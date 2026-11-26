@@ -45,27 +45,33 @@ ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 # 不放 auto：它没有对应的 UI 档位，new 收得下但 submit 必然 effort_not_found。
 # 要做智能选档就在 Skill 层决定具体档位再传进来。
-EFFORTS = {"instant", "medium", "high", "xhigh", "pro"}
-# 用户用中文口语点档位（极速/中级/高级/极高/pro），这里一次性收敛掉，
+# 2026-11-26：GPT-6.2 Astra 五档改为 轻度/高/极高/最高/Pro；新增 light / max，
+# 保留 instant / medium 兼容旧模型，不静默降级或跨语义映射。
+EFFORTS = {"instant", "light", "medium", "high", "xhigh", "max", "pro"}
+# 用户用中文口语点档位（极速/轻度/中级/高级/极高/最高/pro），这里一次性收敛掉，
 # 免得每次都要在 Skill 提示词里让模型自己翻译。
 EFFORT_ALIASES = {
     "pro_standard": "pro", "pro_extended": "pro",
     "即时": "instant", "极速": "instant", "最快": "instant",
+    "轻度": "light", "轻": "light",
     "中": "medium", "中级": "medium", "中等": "medium",
     "高": "high", "高级": "high",
     "极高": "xhigh", "超高": "xhigh",
-    "Pro": "pro", "PRO": "pro", "最高": "pro", "顶配": "pro",
+    "最高": "max", "Max": "max", "MAX": "max",
+    "Pro": "pro", "PRO": "pro", "顶配": "pro",
 }
 ACTIONS = {"review", "design", "debug"}
 
 # 用户没点档位时用它。改这一行即可，不用动别处。
 DEFAULT_EFFORT = "xhigh"    # 极高。用户明确要求：默认就往高了走，别省
 
-# 从审查对象文本里认档位；Pro 需有明确使用语境，避免设备型号抢走中文档位指令。
+# 从审查对象文本里认档位；Pro/轻度/最高 需有明确档位语境，避免设备型号或业务词误判。
 EFFORT_IN_WORDS = [
-    (r"最高档?位?|顶配", "pro"),
+    (r"顶配", "pro"),
+    (r"最高\s*(?:模式|档位?)", "max"),
     (r"即时\s*(?:模式|档位?)?", "instant"),
     (r"极速\s*(?:模式|档位?)?", "instant"),
+    (r"轻度\s*(?:模式|档位?)", "light"),
     (r"极高\s*(?:模式|档位?)?|超高\s*(?:模式|档位?)", "xhigh"),
     (r"高级\s*(?:模式|档位?)|高\s*(?:模式|档位)", "high"),
     (r"中级\s*(?:模式|档位?)?|中等\s*(?:模式|档位?)|中\s*(?:模式|档位)", "medium"),
@@ -937,7 +943,13 @@ def _submit_locked(a):
                 page, target_id = web.open_new_chat(
                     owned_ids=owned, on_page=lambda tid: _remember_page(d, a.id, tid, pending=True))
                 if not web.blank_draft(web.inspect_draft_state(page)):
-                    raise cdp.CdpError("新选页面不是空白首页，保留现场，未清理")
+                    synced_id = web.handoff_draft_id(page)
+                    if not synced_id:
+                        raise cdp.CdpError("新选页面不是空白首页，保留现场，未清理")
+                    with Lock(d):
+                        j = load_job(d, a.id)
+                        j["notes"].append(f"{now()} 新开首页自动带出交接草稿 {synced_id}，清空本页后继续")
+                        save_job(d, j)
             web.clear_verified_draft(page)
             _checkpoint_draft(d, a.id, target_id, web.inspect_draft_state(page))
         web.guard_host(page)
