@@ -29,6 +29,14 @@ No credentials touched, stored, or moved — it drives the session you're alread
 
 ---
 
+## v0.7.4 · 2026-11-26
+
+- **GPT-6.2 models & 5-tier effort support:** added `GPT-6.2 Astra` and `GPT-6.2 Sol` to `EXPECTED_MODELS`; added formal `light` (`轻度`) and `max` (`最高`) tiers while keeping `instant` / `medium` for legacy models without silent cross-tier downgrade; mapped explicit "最高档/最高模式" to `max` and kept `顶配`/`Pro` on `pro` without misclassifying regular prose.
+- **Pasted text attachment card compatibility:** detect pasted-text chips via the new remove button accessibility label first with visible-text fallback (`在文本框中显示` / `在文本字段中显示` / `Show in text field|box`), wait for async chip upload to enable the send button, and remove via the direct button to prevent double injection.
+- **Cross-tab home draft isolation:** when a newly opened home tab auto-restores another `cgh` job's plain-text `# Handoff hf_...` draft via IndexedDB, clear only the new tab (leaving the existing tab untouched); non-Handoff personal drafts and pages with attachments/chips still stop safely.
+- **Hardened sending & diagnostics:** support attachment-only payloads in send checks, use native `.click()` on `<button type="submit">` during retry so form `submit` fires cleanly, and include chip/upload counts, send-button state, and visible dialog/alert hints on `send_not_taken`.
+- **English slider description compatibility:** handle English effort `aria-describedby` strings with or without the word `item`.
+
 ## v0.7.3 · 2026-11-05
 
 - **Reply completion checks:** replies without a complete result marker require the current turn to be complete and the full text to be stable. Pauses and equal-length changes no longer count as completion.

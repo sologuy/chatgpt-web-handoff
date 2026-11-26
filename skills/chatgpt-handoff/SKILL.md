@@ -1,7 +1,7 @@
 ---
 name: chatgpt-handoff
 description: 把当前任务上下文交接给浏览器里已登录的 ChatGPT Web 做深度审查，取回结构化结论。用法 submit / poll / list / abort
-argument-hint: "submit [极速|中级|高级|极高|pro] <要审什么> ｜ poll ｜ list ｜ abort"
+argument-hint: "submit [轻度|高|极高|最高|pro] <要审什么> ｜ poll ｜ list ｜ abort"
 user-invocable: true
 allowed-tools: Bash
 ---
@@ -71,7 +71,7 @@ $CGH new --action review --attach ./bug.png --attach ./trace.log -- <要审什�
 - `--` 之后**原样照抄用户那句话**，不要概括、不要润色、不要translate。
   这句话会被冻结进 `intent.json` 并带哈希，后续任何环节改动它都会被拒绝，
   档位交叉校验也是拿它做的信源。
-- 五个档位：`极速` / `中级` / `高级` / `极高` / `pro`。没有 `auto` 这一档。
+- GPT-6.2 Astra 五个档位：`轻度`（`light`）/ `高`（`high`）/ `极高`（`xhigh`）/ `最高`（`max`）/ `pro`；保留 `极速`（`instant`）/ `中级`（`medium`）兼容旧模型，不静默跨档映射。没有 `auto` 这一档。
 - `Pro` 只在明确的档位/模型使用语境中识别；`MacBook Pro`、`Yoga Slim 7 Pro` 等设备名不覆盖中文档位指令。
 - 审查对象会被冻结进 `intent.json` 并带哈希，`submit` 会校验它原样出现在 `request.md`
   的「目标」节里——防的是建完作业之后正文被改跑题，不是防你写。
@@ -209,7 +209,7 @@ $CGH backfill                                # 补本仓库缺失事件（按 id
 有效结果哨兵；原始回答存在时还须解析一致。补漏不改原件、不推断 outcome。
 账本写失败会向 stderr 告警；已发送的 handoff 不因此重投，核对后再补漏。
 
-模型必须在 `bin/cgh_web.py` 的 `EXPECTED_MODELS` 允许列表内（当前包含 `GPT-6`），每次 submit 都会实测回读。本 Skill 只调推理强度，不切模型。
+模型必须在 `bin/cgh_web.py` 的 `EXPECTED_MODELS` 允许列表内（当前包含 `GPT-6` / `GPT-6.2 Astra` / `GPT-6.2 Sol` 等），每次 submit 都会实测回读。本 Skill 只调推理强度，不切模型。
 
 **并发**：作业闸门是按仓库算的，不同仓库可以同时跑，互不阻塞。
 但 ChatGPT 的推理强度是账号级共享偏好，所以 `cgh` 与同仓 `cgimg` 共用全机提交锁，

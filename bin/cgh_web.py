@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -27,8 +28,10 @@ CHATGPT_HOSTS = {"chatgpt.com", "chat.openai.com"}
 # 仍然能发现「账号被切到别的模型」，但不会因为官方把默认项改成别名就每次都拦。
 # 实测到的原值照旧记进 job.json，审计链不受影响。
 # 2026-10-08 实测当前选中项为 GPT-6，经用户确认纳入允许列表。
+# 2026-11-26 实测默认模型升级为 GPT-6.2 Astra，经用户确认纳入 GPT-6.2 Astra / GPT-6.2 Sol。
 EXPECTED_MODELS = [x.strip() for x in
-                   os.environ.get("CGH_EXPECTED_MODEL", "最新,Latest,GPT-5.6 Sol,GPT-6").split(",")
+                   os.environ.get("CGH_EXPECTED_MODEL",
+                                  "最新,Latest,GPT-5.6 Sol,GPT-6,GPT-6.2 Astra,GPT-6.2 Sol").split(",")
                    if x.strip()]
 EXPECTED_MODEL = EXPECTED_MODELS[0]          # 报错文案用
 
@@ -41,13 +44,17 @@ EXPECTED_MODEL = EXPECTED_MODELS[0]          # 报错文案用
 PAGE_TIMEOUT = int(os.environ.get("CGH_PAGE_TIMEOUT", "150"))
 
 # 每档的标签候选。中文项是 2026-08-19 实测（界面语言 zh-CN）；
-# 2026-10-08 实测英文五档 Instant / Medium / High / Extra High / Pro；其他别名仍只作候选。
+# 2026-10-08 实测英文五档 Instant / Medium / High / Extra High / Pro；
+# 2026-11-26 实测 GPT-6.2 Astra 五档为 轻度 / 高 / 极高 / 最高 / Pro（新增 light / max，
+# 保留 instant / medium 兼容旧模型，不静默把 instant 映射到轻度）。
 # 首项是"想要的那个"，用于日志与回读比对。
 EFFORT_LABELS = {
     "instant": ["即时", "极速", "Instant"],
+    "light": ["轻度", "Light", "Low"],
     "medium": ["中", "Medium"],
     "high": ["高", "High"],
     "xhigh": ["极高", "Extra High", "XHigh"],
+    "max": ["最高", "Max", "Highest"],
     "pro": ["Pro"],
 }
 
@@ -307,7 +314,7 @@ _EFFORT_STATE = f"""(() => {{
   const ids = c ? (c.getAttribute('aria-describedby') || '').split(/\\s+/) : [];
   const txt = ids.map(i => (document.getElementById(i) || {{}}).innerText || '').join(' ');
   const m = txt.match(/^\\s*([^，,]+)[，,]\\s*第\\s*(\\d+)\\s*项/)
-         || txt.match(/^\\s*([^,]+),\\s*item\\s*(\\d+)\\s*of\\s*(\\d+)/i);
+         || txt.match(/^\\s*([^,]+),\\s*(?:item\\s*)?(\\d+)\\s*of\\s*(\\d+)/i);
   return {{now: s ? +s.getAttribute('aria-valuenow') : null,
            min: s ? +s.getAttribute('aria-valuemin') : null,
            max: s ? +s.getAttribute('aria-valuemax') : null,
@@ -451,18 +458,26 @@ def _js_str(s):
 
 # ---------------------------------------------------------------- 正文
 
-# 附件 chip 的锚点。用可见文案（定位优先级 ②）——这个卡片上没有 data-testid，
-# 里面唯一的按钮就是「在文本字段中显示」。文案变了会退化成 0，
-# 下面的「附件数必须 +1」校验会立刻发现，不会静默放行。
+# 附件 chip 的锚点。
+# 2026-11-26 实测新版卡片新增右上角删除键（aria-label="移除粘贴的文本附件"），
+# 展开文案也从「在文本字段中显示」改成「在文本框中显示」，且刚粘贴转成卡片时
+# 往往只暴露移除键。按定位优先级 ① a11y role+name 优先计数移除键，不存在时再
+# 回退 ② 可见文案，避免同一张卡片同时命中两处导致双计数。
 _CHIPS_JS = """
     // 输入框可能还没渲染出来（续聊时接上已有对话页尤其常见）。
     // 不判空的话这里直接抛 TypeError: ... reading 'closest'，
     // 而调用方看到的是一个跟 DOM 完全不沾边的报错，很难往「页面没加载完」上想。
     const _composer = """ + _COMPOSER + """;
     const _form = (_composer && _composer.closest('form')) || document.body;
-    const _hit = e => /在文本字段中显示|Show in text field/.test(e.textContent);
-    const chips = () => [..._form.querySelectorAll('*')]
-        .filter(e => _hit(e) && ![...e.children].some(_hit)).length;
+    const _chipRmBtns = () => [..._form.querySelectorAll('button,[role=button]')].filter(
+        b => /^(移除粘贴的文本附件|Remove pasted text(?: attachment)?)$/i.test((b.getAttribute('aria-label') || '').trim()));
+    const _hit = e => /在文本(?:字段|框)中显示|Show in text (?:field|box)/i.test(e.textContent);
+    const chips = () => {
+        const rm = _chipRmBtns().length;
+        if (rm) return rm;
+        return [..._form.querySelectorAll('*')]
+            .filter(e => _hit(e) && ![...e.children].some(_hit)).length;
+    };
 """
 
 # 量「会被发出去的文本」，不是量渲染结果。
@@ -520,13 +535,21 @@ _PASTE_JS = """
     el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true}));
     // 2026-09-28 新版 composer（ProseMirror、无 #prompt-textarea）不吃合成 paste 事件：
     // 粘贴后仍是空的、也没转成附件，就改用原生 insertText，逐行插入、换行走 insertParagraph。
-    await new Promise(r => setTimeout(r, 400));
-    if (_logical().trim().length === 0 && chips() === chips_before) {
-        el.focus();
-        ARG.text.split('\\n').forEach((ln, i) => {
-            if (i) document.execCommand('insertParagraph');
-            if (ln) document.execCommand('insertText', false, ln);
-        });
+    // 2026-11-26：超长正文转文本附件卡片需要短暂异步挂载，固定 400ms 易误触 fallback
+    // 造成卡片与内联双份内容；改为最多 1500ms 短轮询，一落位即跳出。
+    if (ARG.text.trim().length > 0) {
+        const pasteDeadline = Date.now() + 1500;
+        while (Date.now() < pasteDeadline) {
+            await new Promise(r => setTimeout(r, 150));
+            if (_logical().trim().length > 0 || chips() > chips_before) break;
+        }
+        if (_logical().trim().length === 0 && chips() === chips_before) {
+            el.focus();
+            ARG.text.split('\\n').forEach((ln, i) => {
+                if (i) document.execCommand('insertParagraph');
+                if (ln) document.execCommand('insertText', false, ln);
+            });
+        }
     }
 
     // 不是 sleep 后拍一张照：超长正文转附件要走「清空 composer → 建附件 → chip 出现 →
@@ -552,14 +575,19 @@ _PASTE_JS = """
 """
 
 # 清残留附件：selectAll+delete 只清 composer，**清不掉附件**（2026-08-21 实测）。
-# 附件卡片上没有移除键，唯一的出路是点「在文本字段中显示」把它还原成内联文本再删。
+# 2026-11-26 新版卡片自带「移除粘贴的文本附件」移除键，优先直点删除；
+# 旧版卡片没有移除键时，继续回退点「在文本框/字段中显示」还原成内联文本再删。
 _DROP_CHIPS_JS = """
 """ + _TEXT_JS + _CHIPS_JS + _CLEAR_COMPOSER_JS + """
     const el = """ + _COMPOSER + """;
     if (!el) return {chips: chips(), composer: -1, why: 'no_composer'};
+    for (let i = 0; i < 12 && _chipRmBtns().length > 0; i++) {
+        _chipRmBtns()[0].click();
+        await new Promise(r => setTimeout(r, 400));
+    }
     for (let i = 0; i < 6 && chips() > 0; i++) {
         const btn = [..._form.querySelectorAll('button,[role=button]')].find(
-            b => /在文本字段中显示|Show in text field/.test(b.getAttribute('aria-label') || b.innerText || ''));
+            b => /在文本(?:字段|框)中显示|Show in text (?:field|box)/i.test(b.getAttribute('aria-label') || b.innerText || ''));
         if (!btn) break;
         btn.click();
         await new Promise(r => setTimeout(r, 1500));
@@ -712,6 +740,42 @@ def blank_draft(state):
             and not state["chips"] and not state["uploads"])
 
 
+_HANDOFF_DRAFT_HEAD_RE = re.compile(r"^\s*#\s*Handoff\s+(hf_\d{8}_[0-9a-z]{6})\b")
+_HANDOFF_DRAFT_TS_RE = re.compile(r"^\s*#\s*Handoff\s+(hf_\d{8}_[0-9a-z]{6})\s*·\s*\d{4}-\d{2}-\d{2}\b")
+
+
+def handoff_draft_id(page):
+    """确认未发送首页草稿确属 cgh 自身的交接模板草稿；否则返回 None。
+
+    2026-11-26 实测 ChatGPT 通过 IndexedDB 把未发送首页草稿跨标签页自动恢复到新开的
+    https://chatgpt.com/；在新页清空同步草稿不会修改已打开旧页的编辑器内容。
+    仅放行纯文本、无上传件、无粘贴附件且首行匹配 `# Handoff hf_YYYYMMDD_xxxxxx`
+    （附时间戳或同作业哨兵）的交接草稿，绝不误清用户个人草稿。
+    """
+    guard_host(page)
+    info = page.evaluate("(() => {" + _TEXT_JS + _CHIPS_JS + _UPLOADS_JS + _MESSAGES_JS + """
+        const r = _composer && _composer.getBoundingClientRect();
+        return {root_path: location.pathname === '/',
+                has_composer: !!r && r.width > 0 && r.height > 0,
+                messages: _messageCount(),
+                generating: !!(""" + _STOP_BTN + """),
+                chips: chips(),
+                uploads: _upBtns().length,
+                text: _logical().trim()};
+    })()""")
+    if (not info["root_path"] or not info["has_composer"] or info["messages"]
+            or info["generating"] or info["chips"] or info["uploads"]):
+        return None
+    text = info["text"]
+    m = _HANDOFF_DRAFT_HEAD_RE.match(text)
+    if not m:
+        return None
+    jid = m.group(1)
+    if _HANDOFF_DRAFT_TS_RE.match(text) or f"CGH_RESULT_{jid}" in text:
+        return jid
+    return None
+
+
 def reuse_pending_chat(pending, timeout=PAGE_TIMEOUT):
     """仅恢复本作业的未发首页。存在但不可核验的页必须停下，不能换一页掩盖失败。"""
     target_id = pending["target_id"]
@@ -835,7 +899,13 @@ def inject(page, text, tail=None):
             got["send_enabled"] = t["send_enabled"]
             got["tail_inline"] = True
         if not got.get("send_enabled"):
-            raise CdpError("正文转成了附件，但发送按钮仍不可用")
+            # 2026-11-26 实测新版粘贴文本附件会异步上传到服务端（实测约 11s），
+            # 上传期间卡片仅暴露「移除粘贴的文本附件」且发送按钮禁用；等发送可用并复核卡片仍在。
+            _wait(page, f"(() => {{ const b = {_SEND_BTN}; return !!b && !b.disabled; }})()",
+                  "文本附件上传就绪（发送按钮可用）", timeout=PAGE_TIMEOUT)
+            if count_chips(page) != got["chips_after"]:
+                raise CdpError(f"文本附件等待就绪期间数量变化（期望 {got['chips_after']}），已停止")
+            got["send_enabled"] = True
         return got
 
     raise CdpError(f"正文注入形态不对：落入 {got['len']} 字 / 期望 {want} 字，"
@@ -863,16 +933,22 @@ def send(page, confirm=12):
     所以下面每一个「已发出去」的证据里都包含 stop 按钮的出现，
     只有全部证据都不成立、且 send 按钮还在，才允许换一种方式再点一次。
     """
-    _SENT_JS = "(() => {" + _MESSAGES_JS + """
+    _SENT_JS = "(() => {" + _MESSAGES_JS + _CHIPS_JS + _UPLOADS_JS + """
         const el = """ + _COMPOSER + """;
+        const send = """ + _SEND_BTN + """;
         return JSON.stringify({
             len: el ? el.innerText.trim().length : -1,
+            chips: chips(),
+            uploads: _upBtns().length,
             users: _messages('user').length,
             url: location.pathname,
             stop: !!(""" + _STOP_BTN + """),
-            send: !!(""" + _SEND_BTN + """),
-            enabled: !!(""" + _SEND_BTN + """) && !(""" + _SEND_BTN + """).disabled});
+            send: !!send,
+            enabled: !!send && !send.disabled});
     })()"""
+
+    def _has_payload(st):
+        return st["len"] > 0 or st["chips"] > 0 or st["uploads"] > 0
 
     # 判据一律跟点击前的基线比，不能用绝对值：续聊时 URL 本来就是 /c/...、
     # 本来就有用户消息，用绝对判据的话点击之前就"已发送"，校验形同虚设。
@@ -880,18 +956,20 @@ def send(page, confirm=12):
     # 附件卡片已出现后，发送按钮仍可能短暂禁用；首次点击前等它就绪，避免重传循环。
     deadline = time.monotonic() + PAGE_TIMEOUT
     while (base["send"] and not base["enabled"] and not base["stop"]
-           and base["len"] > 0 and time.monotonic() < deadline):
+           and _has_payload(base) and time.monotonic() < deadline):
         time.sleep(0.25)
         base = json.loads(page.evaluate(_SENT_JS, timeout=20))
-    before = base["len"]
-    if base["stop"] or not base["enabled"] or before <= 0:
+    if base["stop"] or not base["enabled"] or not _has_payload(base):
         raise SendNotTaken("发送前仍在生成或找不到发送控件；未点击发送")
 
     def _sent(st):
         # 任意一条成立就说明这一发已经出去了，绝不能再点。
-        # 前两条是持久信号（发出去之后一直成立），后两条是瞬时的，
+        # 前几条是持久信号（发出去之后一直成立），后两条是瞬时的，
         # 极速档三秒就生成完、stop 会变回 send，所以不能只靠它们。
-        return (st["len"] == 0 or st["url"] != base["url"]
+        return ((base["len"] > 0 and st["len"] == 0)
+                or (base["chips"] > 0 and st["chips"] < base["chips"])
+                or (base["uploads"] > 0 and st["uploads"] < base["uploads"])
+                or st["url"] != base["url"]
                 or st["users"] > base["users"]
                 or (st["stop"] and not base["stop"])
                 or (base["send"] and not st["send"]))
@@ -902,8 +980,6 @@ def send(page, confirm=12):
         if str(e) == "定位失败：发送按钮":
             raise SendNotTaken("发送按钮未就绪；未点击发送") from e
         raise
-    if before <= 0:
-        return                      # 输入框本来就空，验不了，也就不敢重试
 
     def _wait(sec):
         end = time.time() + sec
@@ -919,10 +995,10 @@ def send(page, confirm=12):
     if ok:
         return
 
-    # 到这里五条证据都不成立：输入框内容没动、没有新消息、URL 没变、
+    # 到这里全部证据都不成立：输入框/附件没动、没有新消息、URL 没变、
     # 没有 stop 按钮、send 按钮还在。也就是确证什么都没发生，补一刀是安全的。
     #
-    # 残余竞态：这五条都是渲染层现象，请求已经发出但 DOM 还没更新的那一小段
+    # 残余竞态：这几条都是渲染层现象，请求已经发出但 DOM 还没更新的那一小段
     # 里会误判成「没发」。实测 DOM 在 0.5s 内就更新（输入框清空、stop 出现、
     # URL 变 /c/WEB:），这里等 12s 才动手，留了二十多倍余量。
     # Resource Timing 记不到这个请求（实测发送前后条目数不变），要做到真正
@@ -933,17 +1009,48 @@ def send(page, confirm=12):
     if _sent(final):
         return
     # 换页内事件派发——坐标点击在后台标签页上偶尔会丢。
-    # 用 cdp 里那套完整指针序列，**不要用裸 el.click()**：ChatGPT 的按钮是
-    # React 组件，行为绑在 pointerdown/mousedown 上，只发一个 click 事件不触发。
+    # 2026-11-26 新版发送按钮改为 <button type="submit"> + <form onSubmit>：
+    # 先补齐指针前置事件，submit 按钮走原生 b.click() 以同时尊重 React onClick 守卫
+    # 并触发标准 SubmitEvent；非 submit 按钮继续沿用 _JS_CLICK。
     # 这里用选择器当场重新定位，绝不用之前那次的坐标（那个位置现在可能是 stop）。
-    page.evaluate("(() => { const b = " + _SEND_BTN + ";"
-                  f" return b ? {cdp.Page._JS_CLICK}(b) : false; }})()", timeout=20)
+    page.evaluate("(() => { const b = " + _SEND_BTN + """;
+        if (!b) return false;
+        if (b.type === 'submit') {
+            const r = b.getBoundingClientRect();
+            const o = {bubbles: true, cancelable: true, composed: true,
+                       clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+                       button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true};
+            b.dispatchEvent(new PointerEvent('pointerdown', {...o, buttons: 1}));
+            b.dispatchEvent(new MouseEvent('mousedown', {...o, buttons: 1}));
+            b.dispatchEvent(new PointerEvent('pointerup', {...o, buttons: 0}));
+            b.dispatchEvent(new MouseEvent('mouseup', {...o, buttons: 0}));
+            b.click();
+            return true;
+        }
+        return """ + cdp.Page._JS_CLICK + """(b);
+    })()""", timeout=20)
     ok, st = _wait(confirm)
     if ok:
         return
+    diag = ""
+    try:
+        hints = page.evaluate("""(() => {
+            const visible = e => { const r = e.getBoundingClientRect(); return getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none' && r.width > 0 && r.height > 0; };
+            return [...document.querySelectorAll('[role="dialog"],[role="alertdialog"],[role="alert"]')]
+                .filter(visible)
+                .map(e => (e.innerText || '').replace(/\\s+/g, ' ').trim())
+                .filter(Boolean)
+                .slice(0, 2)
+                .map(s => s.slice(0, 120));
+        })()""", timeout=10)
+        if hints:
+            diag = f"；页面提示={hints}"
+    except (CdpError, OSError):
+        pass
     raise SendNotTaken(
-        f"点了两次发送（坐标 + 页内派发），{confirm * 2}s 内输入框仍是 {st['len']} 字、"
-        "没有新消息、没有 stop 按钮——确证没发出去")
+        f"点了两次发送（坐标 + 页内派发），{confirm * 2}s 内输入框仍是 {st['len']} 字"
+        f"（文本附件 {st['chips']}、上传件 {st['uploads']}、发送可用={st['enabled']}）、"
+        f"没有新消息、没有 stop 按钮——确证没发出去{diag}")
 
 
 CONV_URL_JS = """(() => {
