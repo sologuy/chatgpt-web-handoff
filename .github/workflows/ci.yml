@@ -12,7 +12,7 @@ jobs:
     # 开标签页、选档位、注入正文、发送、判完成 —— 全都测不到，
     # 那些必须在有已登录 ChatGPT 的真实 Chrome 上手动跑一次。
     name: 干跑清单 · Python ${{ matrix.python }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.python == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
