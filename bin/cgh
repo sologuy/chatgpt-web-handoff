@@ -775,6 +775,9 @@ def _mark(d, job_id, status, code, msg, **extra):
 
 def _classify(exc):
     """把 CDP 异常归到契约里的状态，而不是一律 failed。"""
+    import cgh_web as web
+    if isinstance(exc, web.UploadMismatch):
+        return "ui_changed", "ui_changed"
     if isinstance(exc, OSError):
         # 页面冻结时 Runtime.evaluate 永不返回，socket 直接抛 TimeoutError。
         # 这不是 ChatGPT 改版，是浏览器侧不响应。
@@ -941,14 +944,22 @@ def _submit_locked(a):
             if page is None:
                 owned = [job["page_id"]] if job.get("page_id") else []
                 page, target_id = web.open_new_chat(
-                    owned_ids=owned, on_page=lambda tid: _remember_page(d, a.id, tid, pending=True))
-                if not web.blank_draft(web.inspect_draft_state(page)):
+                    owned_ids=owned,
+                    on_page=lambda tid: _remember_page(d, a.id, tid, pending=True),
+                    on_fail_dir=jd,
+                )
+                draft = web.inspect_draft_state(page)
+                if not web.safe_root_draft(draft):
+                    raise cdp.CdpError("新选页面不是空白首页，保留现场，未清理")
+                if not web.blank_draft(draft):
                     synced_id = web.handoff_draft_id(page)
-                    if not synced_id:
-                        raise cdp.CdpError("新选页面不是空白首页，保留现场，未清理")
+                    note = (f"{now()} 新开首页自动带出交接草稿 {synced_id}，清空本页后继续"
+                            if synced_id else
+                            f"{now()} 新开首页带出未发草稿（text={draft['text_len']}字, "
+                            f"chips={draft['chips']}, uploads={len(draft['uploads'])}），按任务优先规则清空后继续")
                     with Lock(d):
                         j = load_job(d, a.id)
-                        j["notes"].append(f"{now()} 新开首页自动带出交接草稿 {synced_id}，清空本页后继续")
+                        j["notes"].append(note)
                         save_job(d, j)
             web.clear_verified_draft(page)
             _checkpoint_draft(d, a.id, target_id, web.inspect_draft_state(page))
@@ -990,10 +1001,10 @@ def _submit_locked(a):
                 job["model_toggle"] = eff.get("model_toggle")
                 save_job(d, job)
 
-            if eff["model"] and eff["model"] not in web.EXPECTED_MODELS and not a.allow_model_drift:
+            if (not eff["model"] or eff["model"] not in web.EXPECTED_MODELS) and not a.allow_model_drift:
                 page.close()
                 _mark(d, a.id, "model_changed", "model_changed",
-                      f"模型不在允许列表 {web.EXPECTED_MODELS} 里，实测是 {eff['model']}",
+                      f"模型不在允许列表 {web.EXPECTED_MODELS} 里，实测是 {eff['model'] or '未识别'}",
                       hint="确认无误就改 bin/cgh_web.py 的 EXPECTED_MODELS（或设 CGH_EXPECTED_MODEL 环境变量，逗号分隔）；"
                            "只想这次放行用 --allow-model-drift")
 
@@ -1032,7 +1043,7 @@ def _submit_locked(a):
             # 都不能证明「没发出去」——一律按不确定处理，绝不自动重投。
             try:
                 try:
-                    web.send(page)
+                    web.send(page, expected_uploads=[x["path"] for x in atts])
                 except web.SendNotTaken as e:
                     # 确证没发出去，那就把刚打的发送戳撤回——否则下次 submit
                     # 会被幂等闸门拦住，逼人去做 confirm / --force-resend，
@@ -1085,16 +1096,23 @@ def _submit_locked(a):
             page.close()
         _mark(d, a.id, "wrong_page", "wrong_page", str(e))
     except (cdp.CdpError, OSError) as e:
+        status, code = _classify(e)
+        diag_err = None
         if page:
             try:
                 (jd / "failed-page.txt").write_text(
                     json.dumps(web.read_progress(page), ensure_ascii=False, indent=2),
                     encoding="utf-8")
-            except cdp.CdpError:
+            except (cdp.CdpError, OSError):
                 pass
+            if status == "ui_changed":
+                try:
+                    web.save_failed_page(page, jd)
+                except (cdp.CdpError, OSError) as se:
+                    diag_err = str(se)
             page.close()
-        status, code = _classify(e)
-        _mark(d, a.id, status, code, str(e))
+        extra = {"diagnostics_warning": diag_err} if diag_err else {}
+        _mark(d, a.id, status, code, str(e), **extra)
 
     with Lock(d):
         job = load_job(d, a.id)

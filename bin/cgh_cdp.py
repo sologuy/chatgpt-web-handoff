@@ -77,8 +77,13 @@ class _WS:
             raise CdpError(f"WS 握手失败：{status.decode('utf-8', 'replace')}")
         self._rx = rest
 
-    def _exact(self, n):
+    def _exact(self, n, deadline=None):
         while len(self._rx) < n:
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("WS 读取超时")
+                self.sock.settimeout(left)
             chunk = self.sock.recv(1 << 16)
             if not chunk:
                 raise CdpError("WS 连接已关闭")
@@ -104,17 +109,17 @@ class _WS:
     def send(self, text):
         self._frame(0x1, text.encode("utf-8"))
 
-    def recv(self):
+    def recv(self, deadline=None):
         parts = []
         while True:
-            b0, b1 = self._exact(2)
+            b0, b1 = self._exact(2, deadline)
             fin, opcode = b0 & 0x80, b0 & 0x0F
             n = b1 & 0x7F
             if n == 126:
-                n = struct.unpack(">H", self._exact(2))[0]
+                n = struct.unpack(">H", self._exact(2, deadline))[0]
             elif n == 127:
-                n = struct.unpack(">Q", self._exact(8))[0]
-            data = self._exact(n) if n else b""
+                n = struct.unpack(">Q", self._exact(8, deadline))[0]
+            data = self._exact(n, deadline) if n else b""
             if opcode == 0x9:            # ping → 回 pong
                 self._frame(0xA, data)
                 continue
@@ -150,16 +155,43 @@ class Session:
     def call(self, method, params=None, timeout=60):
         self._id += 1
         mid = self._id
-        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            msg = json.loads(self.ws.recv())
-            if msg.get("id") != mid:
-                continue                  # 事件通知，本项目不订阅，直接丢
-            if "error" in msg:
-                raise CdpError(f"{method} 失败：{msg['error'].get('message')}")
-            return msg.get("result", {})
-        raise CdpError(f"{method} 超时（{timeout}s）")
+        deadline = time.monotonic() + timeout
+        sock = getattr(self.ws, "sock", None)
+        prev_timeout = sock.gettimeout() if sock is not None else None
+        try:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise CdpError(f"{method} 超时（{timeout}s）")
+            if sock is not None:
+                sock.settimeout(left)
+            try:
+                self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+            except (TimeoutError, socket.timeout):
+                raise CdpError(f"{method} 超时（{timeout}s）")
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise CdpError(f"{method} 超时（{timeout}s）")
+                if sock is not None:
+                    sock.settimeout(left)
+                try:
+                    raw = self.ws.recv(deadline=deadline) if isinstance(self.ws, _WS) else self.ws.recv()
+                except (TimeoutError, socket.timeout):
+                    raise CdpError(f"{method} 超时（{timeout}s）")
+                if time.monotonic() > deadline:
+                    raise CdpError(f"{method} 超时（{timeout}s）")
+                msg = json.loads(raw)
+                if msg.get("id") != mid:
+                    continue                  # 事件通知，本项目不订阅，直接丢
+                if "error" in msg:
+                    raise CdpError(f"{method} 失败：{msg['error'].get('message')}")
+                return msg.get("result", {})
+        finally:
+            if sock is not None:
+                try:
+                    sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
 
     def close(self):
         self.ws.close()
@@ -259,28 +291,43 @@ class Page(Session):
         """
         deadline = time.time() + budget
         awake = None
+        is_awake = lambda a: bool(
+            a and a.get("vis") == "visible" and a.get("focus")
+            and a.get("raf") and a.get("timer")
+        )
         while True:
             awake = self._awake_probe(1500, deadline)
-            if awake and awake.get("raf") and awake.get("timer"):
+            if time.time() > deadline:
+                awake = _DEAD
+                break
+            if is_awake(awake):
                 break
             if time.time() >= deadline:
                 break
             # 重新施加一次再宽限地探——override 可能是真丢了，也可能只是页面忙
             for method, params in (("Page.setWebLifecycleState", {"state": "active"}),
                                    ("Emulation.setFocusEmulationEnabled", {"enabled": True})):
+                left = deadline - time.time()
+                if left <= 0:
+                    break
                 try:
-                    self.call(method, params)
+                    self.call(method, params, timeout=min(10.0, left))
                 except CdpError:
                     pass
-            awake = self._awake_probe(5000, deadline)
-            if awake and awake.get("raf") and awake.get("timer"):
-                break
             if time.time() >= deadline:
                 break
-            time.sleep(1)
+            awake = self._awake_probe(5000, deadline)
+            if time.time() > deadline:
+                awake = _DEAD
+                break
+            if is_awake(awake):
+                break
+            left = deadline - time.time()
+            if left <= 0:
+                break
+            time.sleep(min(1.0, left))
 
-        if (not awake or awake.get("vis") != "visible" or not awake.get("focus")
-                or not awake.get("raf") or not awake.get("timer")):
+        if not is_awake(awake):
             raise CdpError(
                 f"后台标签页解冻失败（visibilityState={awake and awake.get('vis')}, "
                 f"hasFocus={awake and awake.get('focus')}, rAF={awake and awake.get('raf')}, "
@@ -437,7 +484,7 @@ def _page_ws(target_id):
     raise CdpError(f"新标签页 {target_id} 未出现在 /json/list")
 
 
-def open_page(url, timeout=60, background=True, on_created=None):
+def open_page(url, timeout=60, background=True, on_created=None, on_timeout=None):
     """新开标签页并返回 (Page, target_id)。走浏览器级 Target.createTarget，比 PUT /json/new 稳。
 
     默认后台创建：不抢焦点、不闪标签页。
@@ -469,9 +516,22 @@ def open_page(url, timeout=60, background=True, on_created=None):
     page.unfreeze(check=False)         # 赶在导航前施加；自检等加载完再做
     # 新 target 刚建出来时还停在 about:blank，readyState 就已经是 complete。
     # 只等 readyState 会拿到空 host，让调用方的白名单校验误判成「页面不对」。
+    transient_nav_errs = (
+        "Cannot find default execution context",
+        "Execution context was destroyed",
+    )
     deadline = time.time() + timeout
+    last_err = None
     while time.time() < deadline:
-        state = page.evaluate("[document.readyState, location.host]")
+        try:
+            state = page.evaluate("[document.readyState, location.host]")
+        except CdpError as e:
+            msg = str(e)
+            if any(k in msg for k in transient_nav_errs):
+                last_err = msg
+                time.sleep(0.3)
+                continue
+            raise
         if state and state[1] and state[0] in ("interactive", "complete"):
             # 导航会重置 override，这里重新施加一次。
             # 但**不自检**：页面刚加载完正在跑 bundle，长主线程任务会把探针挡住，
@@ -479,7 +539,27 @@ def open_page(url, timeout=60, background=True, on_created=None):
             page.unfreeze(check=False)
             return page, target_id
         time.sleep(0.3)
-    raise CdpError(f"页面 {url} 在 {timeout}s 内未完成导航（当前 {page.evaluate('location.href')}）")
+    diag_warn = None
+    if on_timeout is not None:
+        try:
+            diag_warn = on_timeout(page)
+        except Exception as se:
+            diag_warn = str(se)
+    try:
+        cur = page.evaluate("location.href")
+    except (CdpError, OSError) as e:
+        err = str(e)
+        if last_err and err != last_err and not any(k in err for k in transient_nav_errs):
+            cur = f"{err}（此前导航瞬态错误：{last_err}）"
+        else:
+            cur = last_err or err
+    finally:
+        try:
+            page.close()
+        except Exception:
+            pass
+    warn_suffix = f"（{diag_warn}）" if diag_warn else ""
+    raise CdpError(f"页面 {url} 在 {timeout}s 内未完成导航（当前 {cur}）{warn_suffix}")
 
 
 def attach(target_id):

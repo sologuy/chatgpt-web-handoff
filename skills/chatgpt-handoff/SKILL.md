@@ -209,7 +209,7 @@ $CGH backfill                                # 补本仓库缺失事件（按 id
 有效结果哨兵；原始回答存在时还须解析一致。补漏不改原件、不推断 outcome。
 账本写失败会向 stderr 告警；已发送的 handoff 不因此重投，核对后再补漏。
 
-模型必须在 `bin/cgh_web.py` 的 `EXPECTED_MODELS` 允许列表内（当前包含 `GPT-6` / `GPT-6.2 Astra` / `GPT-6.2 Sol` 等），每次 submit 都会实测回读。本 Skill 只调推理强度，不切模型。
+模型必须在 `bin/cgh_web.py` 的 `EXPECTED_MODELS` 允许列表内（当前包含 `默认` / `Default` / `GPT-6` / `GPT-6.2 Astra` / `GPT-6.2 Sol` 等），每次 submit 都会实测精确选中项回读（未识别到选中项也会阻断）。本 Skill 只调推理强度，不切模型。
 
 **并发**：作业闸门是按仓库算的，不同仓库可以同时跑，互不阻塞。
 但 ChatGPT 的推理强度是账号级共享偏好，所以 `cgh` 与同仓 `cgimg` 共用全机提交锁，
