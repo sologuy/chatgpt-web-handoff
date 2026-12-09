@@ -135,10 +135,16 @@ def run(a, meta):
             raise ImageError("output_type", "输出文件请使用 PNG/JPEG/WebP/GIF 扩展名，或指定目录")
         (output.parent if is_file else output).mkdir(parents=True, exist_ok=True)
 
-        page, tid = web.open_new_chat(on_page=remember_page)
+        diag_dir = Path.home() / ".cgh" / "diagnostics" / meta["id"]
+        page, tid = web.open_new_chat(on_page=remember_page, on_fail_dir=diag_dir)
         web.guard_host(page)
         if not web.check_login(page):
             raise ImageError("auth_required", "ChatGPT 未登录")
+        draft = web.inspect_draft_state(page)
+        if not web.safe_root_draft(draft):
+            raise ImageError("ui_changed", "新选页面不是空白首页，保留现场，未清理")
+        if not web.blank_draft(draft):
+            web.clear_verified_draft(page)
         if refs:
             web.attach_files(page, refs)
         before = [im["src"] for im in web.read_image_state(page)["images"]]
@@ -148,8 +154,9 @@ def run(a, meta):
             web.guard_host(page)
             cfg = web.configure(page, EFFORT)
             meta.update(effort_actual=cfg["effort_actual"], model=cfg["model"])
-            if cfg["model"] and cfg["model"] not in web.EXPECTED_MODELS and not a.allow_model_drift:
-                raise ImageError("model_changed", f"模型不在允许列表 {web.EXPECTED_MODELS}，实测 {cfg['model']}")
+            if (not cfg["model"] or cfg["model"] not in web.EXPECTED_MODELS) and not a.allow_model_drift:
+                raise ImageError("model_changed",
+                                 f"模型不在允许列表 {web.EXPECTED_MODELS}，实测 {cfg['model'] or '未识别'}")
             web.guard_host(page)
             settled = web.read_effort(page)
             if settled not in web._labels(EFFORT):
@@ -159,7 +166,7 @@ def run(a, meta):
                               "page_id": meta["page_id"], "at": meta["send_attempted_at"]}),
                   file=sys.stderr, flush=True)
             try:
-                web.send(page)
+                web.send(page, expected_uploads=refs)
                 meta["conversation_url"] = web.wait_conversation_url(page, timeout=90)
             except web.SendNotTaken as exc:
                 meta["send_attempted_at"] = None
@@ -217,11 +224,13 @@ def run(a, meta):
         if page is not None and code == "ui_changed":
             diagnostics = Path.home() / ".cgh" / "diagnostics" / meta["id"]
             try:
-                diagnostics.mkdir(parents=True, exist_ok=True)
                 web.save_failed_page(page, diagnostics)
                 payload["diagnostics"] = str(diagnostics)
-            except (cdp.CdpError, OSError):
-                pass
+            except (cdp.CdpError, OSError) as se:
+                payload["diagnostics"] = str(diagnostics)
+                payload["diagnostics_warning"] = str(se)
+        elif (Path.home() / ".cgh" / "diagnostics" / meta["id"]).exists():
+            payload["diagnostics"] = str(Path.home() / ".cgh" / "diagnostics" / meta["id"])
     finally:
         if page is not None:
             try:

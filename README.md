@@ -29,6 +29,14 @@ No credentials touched, stored, or moved — it drives the session you're alread
 
 ---
 
+## v0.7.5 · 2026-12-09
+
+- **2026-12-09 ChatGPT Web UI adaptation:** added `默认` / `Default` to `EXPECTED_MODELS`, removed the first-item fallback in `_MODEL_CHECKED` so an unreadable model can never silently pass as `Default`, and added `使用 ChatGPT Work` / `Use ChatGPT Work` to primary composer matching.
+- **Unified upload-card parsing & 1-to-1 verification:** unified `_upBtns()` and `_upNames()` with paired-quote stripping, explicit Chinese/English pasted-text chip exclusion, and extensionless filename support (`Makefile`), fixing the leading-quote PDF mismatch bug; upgraded verification to 1-to-1 basename matching with server-side image transcoding (`.png` → `.webp`) and duplicate `(N)` suffix support.
+- **File-input selection & upload resilience:** strictly prefer enabled generic file inputs (`附加文件` / `Attach files` / empty `accept`) requiring `multiple` for multi-file uploads without falling back to `image/*` for documents; retry once after 15s when zero cards and zero upload activity delta are observed, attach structured diagnostics on timeout, and run read-only `verify_uploads` inside `BrowserLock` before sending.
+- **Task-first unsent home-draft clearing:** both `cgh` and `cgimg` verify a clean root home page and clear unsent IndexedDB drafts via `clear_verified_draft()` before proceeding (pages with messages or active generation still stop; `doctor --deep` remains read-only).
+- **Navigation, unfreeze & diagnostics hardening:** narrow `open_page` retries to transient execution-context errors without masking closed-target failures; unify `_verify_awake` exit criteria across `visible`, `focus`, `rAF`, and `timer` within budget; save `failed-page.webp` and `failed-snapshot.txt` on `cgh submit` `ui_changed` failures.
+
 ## v0.7.4 · 2026-11-26
 
 - **GPT-6.2 models & 5-tier effort support:** added `GPT-6.2 Astra` and `GPT-6.2 Sol` to `EXPECTED_MODELS`; added formal `light` (`轻度`) and `max` (`最高`) tiers while keeping `instant` / `medium` for legacy models without silent cross-tier downgrade; mapped explicit "最高档/最高模式" to `max` and kept `顶配`/`Pro` on `pro` without misclassifying regular prose.

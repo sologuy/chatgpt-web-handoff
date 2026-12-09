@@ -27,6 +27,14 @@
 
 ---
 
+## v0.7.5 · 2026-12-09
+
+- **2026-12-09 ChatGPT Web 改版适配**：`EXPECTED_MODELS` 纳入新版模型菜单首项 `默认` / `Default`，同时移除 `_MODEL_CHECKED` 找不到选中项时回退首项的兜底并在模型未识别时阻断发送；`_COMPOSER` 优先级 ① 补齐 `使用 ChatGPT Work` / `Use ChatGPT Work`。
+- **上传卡片解析与一对一核对修复**：统一 `_upBtns()` 与 `_upNames()` 解析逻辑，严格配对剥离外层引号、显式排除中英文粘贴文本卡片并支持无扩展名文件（如 `Makefile`），彻底修复 `“三联体”...pdf` 等引号开头文档被误删开头引号的问题；文件名核对改为完整 basename 一对一消费，并兼容服务端将上传图片转码为 `.webp` 与 `(N)` 重名编号。
+- **上传框严选与 0/N 防呆加固**：优先选择启用态通用附件框（`附加文件` / `accept=""`），多文件请求强制 `multiple` 且非图片绝不回退 `image/*` 框；首传满 15s 仍零卡片且无上传活动增量时清空 `input.value` 重投 1 次并附诊断详情；`cgh` 与 `cgimg` 发送前在锁内增加只读附件复验。
+- **首页未发草稿任务优先清理**：`cgh` 与 `cgimg` 统一在确认安全根首页后自动清空 IndexedDB 带出的未发草稿并验空继续，避免日常任务被历史草稿拦停（已有消息或生成中仍严格拦停；`doctor --deep` 仍只读不清草稿）。
+- **导航与解冻边界加固**：`open_page` 窄范围重试导航切换期瞬态执行上下文错误（不吞掉目标关闭或永久错误）；`_verify_awake` 循环退出与终判统一校验 `visible + focus + rAF + timer` 且遵守总预算；`cgh submit` 遇 `ui_changed` 同步保存 `failed-page.webp` 与 `failed-snapshot.txt`。
+
 ## v0.7.4 · 2026-11-26
 
 - **GPT-6.2 模型与五档推理适配**：`EXPECTED_MODELS` 纳入 `GPT-6.2 Astra` 与 `GPT-6.2 Sol`；新增 `light`（`轻度`）和 `max`（`最高`）两个正式档位，保留 `instant` / `medium` 兼容旧模型且绝不静默跨档映射；「最高档/最高模式」映射为 `max`，「顶配/Pro」保持 `pro`，避免业务正文词误判。

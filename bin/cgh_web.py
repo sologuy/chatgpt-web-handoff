@@ -29,9 +29,10 @@ CHATGPT_HOSTS = {"chatgpt.com", "chat.openai.com"}
 # 实测到的原值照旧记进 job.json，审计链不受影响。
 # 2026-10-08 实测当前选中项为 GPT-6，经用户确认纳入允许列表。
 # 2026-11-26 实测默认模型升级为 GPT-6.2 Astra，经用户确认纳入 GPT-6.2 Astra / GPT-6.2 Sol。
+# 2026-12-09 实测模型下拉首项从「选用多种模型」改为「默认」，纳入 默认 / Default（仍要求精确选中）。
 EXPECTED_MODELS = [x.strip() for x in
                    os.environ.get("CGH_EXPECTED_MODEL",
-                                  "最新,Latest,GPT-5.6 Sol,GPT-6,GPT-6.2 Astra,GPT-6.2 Sol").split(",")
+                                  "默认,Default,最新,Latest,GPT-5.6 Sol,GPT-6,GPT-6.2 Astra,GPT-6.2 Sol").split(",")
                    if x.strip()]
 EXPECTED_MODEL = EXPECTED_MODELS[0]          # 报错文案用
 
@@ -78,12 +79,16 @@ class EffortNotFound(CdpError):
         self.available = available
 
 
+class UploadMismatch(CdpError):
+    pass
+
+
 # ---------------------------------------------------------------- JS 片段
 
 _COMPOSER = """(() => {
   const visible = e => { const r = e.getBoundingClientRect(); return getComputedStyle(e).visibility !== 'hidden' && r.width > 0 && r.height > 0; };
   const named = [...document.querySelectorAll('[role="textbox"][contenteditable="true"]')].find(e =>
-    /^(询问 ChatGPT|Ask ChatGPT|Message ChatGPT)$/.test(e.getAttribute('aria-label') || '')
+    /^(询问 ChatGPT|使用 ChatGPT Work|Ask ChatGPT|Message ChatGPT|Use ChatGPT Work)$/.test(e.getAttribute('aria-label') || '')
     && e.closest('form') && visible(e));
   return named || [...document.querySelectorAll('#prompt-textarea,[data-composer-markdown]')]
     .find(e => e.closest('form') && visible(e)) || null;
@@ -234,14 +239,28 @@ def _find_blank_chat(owned_ids=()):
     return None, None
 
 
-def open_new_chat(timeout=PAGE_TIMEOUT, owned_ids=(), on_page=None):
+def _capture_fail_dir(page, on_fail_dir):
+    if on_fail_dir is None:
+        return None
+    try:
+        guard_host(page)
+        save_failed_page(page, on_fail_dir)
+    except (CdpError, OSError) as se:
+        return str(se)
+    return None
+
+
+def open_new_chat(timeout=PAGE_TIMEOUT, owned_ids=(), on_page=None, on_fail_dir=None):
     """开一个干净的新会话页，绝不复用用户已有的对话页。
 
     owned_ids 仅限调用方当前作业的 targetId，不跨作业回收历史页面。
     """
     page, target_id = _find_blank_chat(owned_ids)
     if page is None:
-        page, target_id = cdp.open_page("https://chatgpt.com/", timeout=timeout, on_created=on_page)
+        page, target_id = cdp.open_page(
+            "https://chatgpt.com/", timeout=timeout, on_created=on_page,
+            on_timeout=(lambda p: _capture_fail_dir(p, on_fail_dir)) if on_fail_dir is not None else None,
+        )
     elif on_page:
         try:
             on_page(target_id)
@@ -259,8 +278,17 @@ def open_new_chat(timeout=PAGE_TIMEOUT, owned_ids=(), on_page=None):
               "档位按钮就绪", timeout)
         if not check_login(page):
             raise CdpError("ChatGPT 未登录或被跳到登录页")
-    except Exception:
+    except Exception as exc:
+        diag_warn = None
+        if (on_fail_dir is not None and not isinstance(exc, WrongPage)
+                and "未登录" not in str(exc) and "登录页" not in str(exc)):
+            diag_warn = _capture_fail_dir(page, on_fail_dir)
         page.close()          # 只断 WS，标签页留着给人看现场
+        if diag_warn:
+            if isinstance(exc, CdpError):
+                raise CdpError(f"{exc}（{diag_warn}）") from exc
+            if isinstance(exc, OSError):
+                raise OSError(f"{exc}（{diag_warn}）") from exc
         raise
     return page, target_id
 
@@ -331,13 +359,15 @@ _MODEL_TOGGLE = f"""(() => {{
   return t ? (t.innerText || '').replace(/\\s+/g, ' ').trim() : null;
 }})()"""
 
+# 2026-12-09：模型菜单首项改为「默认」，不能在读不到 aria-checked=true 时回退取首项，
+# 否则模型识别失效会被静默当成「默认」放过。必须恰好有一个选中项。
 _MODEL_CHECKED = f"""(() => {{
   const g = document.querySelector('{_PICKER}');
   if (!g) return null;
-  const r = [...g.querySelectorAll('[role=menuitemradio]')]
-    .find(x => x.getAttribute('aria-checked') === 'true')
-    || g.querySelector('[role=menuitemradio]');
-  return r ? r.innerText.replace(/\\s+/g, ' ').trim() : null;
+  const checked = [...g.querySelectorAll('[role=menuitemradio]')]
+    .filter(x => x.getAttribute('aria-checked') === 'true');
+  if (checked.length !== 1) return null;
+  return checked[0].innerText.replace(/\\s+/g, ' ').trim() || null;
 }})()"""
 
 _LEFT, _RIGHT = ("ArrowLeft", 37), ("ArrowRight", 39)
@@ -507,32 +537,56 @@ _TEXT_JS = r"""
 """
 
 _CLEAR_COMPOSER_JS = """
-    const _clearComposer = async el => {
-        if (!_logical().trim()) return true;
+    const _clearComposer = async (el, rootOnly=false) => {
+        if (rootOnly && !_safeRoot()) return 'not_safe_root';
+        if (!_logical().trim()) return 'ok';
         el.focus();
-        if (document.activeElement !== el) return false;
+        if (rootOnly && !_safeRoot()) return 'not_safe_root';
+        if (document.activeElement !== el) return 'failed';
         const selection = window.getSelection(), range = document.createRange();
         range.selectNodeContents(el);
         selection.removeAllRanges();
         selection.addRange(range);
+        if (rootOnly && !_safeRoot()) return 'not_safe_root';
         document.execCommand('delete');
         await new Promise(r => setTimeout(r, 150));
-        return el.isConnected && document.activeElement === el && !_logical().trim();
+        if (rootOnly && !_safeRoot()) return 'not_safe_root';
+        return (el.isConnected && document.activeElement === el && !_logical().trim()) ? 'ok' : 'failed';
+    };
+"""
+
+_SAFE_ROOT_JS = """
+    const _safeRoot = () => {
+        const c = """ + _COMPOSER + """;
+        const r = c && c.getBoundingClientRect();
+        return location.pathname === '/' && !!r && r.width > 0 && r.height > 0
+            && _messageCount() === 0 && !(""" + _STOP_BTN + """);
     };
 """
 
 _PASTE_JS = """
     const el = """ + _COMPOSER + """;
     if (!el) return {ok: false, why: 'no_composer'};
-""" + _TEXT_JS + _CHIPS_JS + _MESSAGES_JS + _CLEAR_COMPOSER_JS + """
+""" + _TEXT_JS + _CHIPS_JS + _MESSAGES_JS + _SAFE_ROOT_JS + _CLEAR_COMPOSER_JS + """
     const before = _messageCount();
     const chips_before = chips();
+    if (ARG.root_only && !_safeRoot())
+        return {ok: false, why: 'not_safe_root'};
     el.focus();
-    if (ARG.clear && !await _clearComposer(el))
-        return {ok: false, why: 'composer_clear_failed'};
-    const dt = new DataTransfer();
-    dt.setData('text/plain', ARG.text);
-    el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true}));
+    if (ARG.clear) {
+        const cr = await _clearComposer(el, !!ARG.root_only);
+        if (cr === 'not_safe_root')
+            return {ok: false, why: 'not_safe_root'};
+        if (cr !== 'ok')
+            return {ok: false, why: 'composer_clear_failed'};
+    }
+    if (ARG.root_only && !_safeRoot())
+        return {ok: false, why: 'not_safe_root'};
+    if (ARG.text.length > 0 || !ARG.root_only) {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', ARG.text);
+        el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true}));
+    }
     // 2026-09-28 新版 composer（ProseMirror、无 #prompt-textarea）不吃合成 paste 事件：
     // 粘贴后仍是空的、也没转成附件，就改用原生 insertText，逐行插入、换行走 insertParagraph。
     // 2026-11-26：超长正文转文本附件卡片需要短暂异步挂载，固定 400ms 易误触 fallback
@@ -578,23 +632,32 @@ _PASTE_JS = """
 # 2026-11-26 新版卡片自带「移除粘贴的文本附件」移除键，优先直点删除；
 # 旧版卡片没有移除键时，继续回退点「在文本框/字段中显示」还原成内联文本再删。
 _DROP_CHIPS_JS = """
-""" + _TEXT_JS + _CHIPS_JS + _CLEAR_COMPOSER_JS + """
+""" + _TEXT_JS + _CHIPS_JS + _MESSAGES_JS + _SAFE_ROOT_JS + _CLEAR_COMPOSER_JS + """
     const el = """ + _COMPOSER + """;
     if (!el) return {chips: chips(), composer: -1, why: 'no_composer'};
+    const rootOnly = !!(ARG && ARG.root_only);
     for (let i = 0; i < 12 && _chipRmBtns().length > 0; i++) {
+        if (rootOnly && !_safeRoot()) return {chips: chips(), composer: -1, why: 'not_safe_root'};
         _chipRmBtns()[0].click();
         await new Promise(r => setTimeout(r, 400));
     }
     for (let i = 0; i < 6 && chips() > 0; i++) {
+        if (rootOnly && !_safeRoot()) return {chips: chips(), composer: -1, why: 'not_safe_root'};
         const btn = [..._form.querySelectorAll('button,[role=button]')].find(
             b => /在文本(?:字段|框)中显示|Show in text (?:field|box)/i.test(b.getAttribute('aria-label') || b.innerText || ''));
         if (!btn) break;
         btn.click();
         await new Promise(r => setTimeout(r, 1500));
-        if (!await _clearComposer(el))
+        const cr1 = await _clearComposer(el, rootOnly);
+        if (cr1 === 'not_safe_root')
+            return {chips: chips(), composer: -1, why: 'not_safe_root'};
+        if (cr1 !== 'ok')
             return {chips: chips(), composer: _logical().trim().length, why: 'composer_clear_failed'};
     }
-    if (!await _clearComposer(el))
+    const cr2 = await _clearComposer(el, rootOnly);
+    if (cr2 === 'not_safe_root')
+        return {chips: chips(), composer: -1, why: 'not_safe_root'};
+    if (cr2 !== 'ok')
         return {chips: chips(), composer: _logical().trim().length, why: 'composer_clear_failed'};
     return {chips: chips(), composer: _logical().trim().length};
 """
@@ -608,30 +671,165 @@ _DROP_CHIPS_JS = """
 # 锚点用每张卡片上的移除按钮：aria-label 形如「移除文件1：a.png」
 # （英文界面是 Remove file 1: ...）。这是定位优先级①的 a11y name；
 # 卡片本身只有 tailwind 生成的 class，改版必变，不能用。
-# 2026-10-10 实测新版改成「移除 a.docx」（空格 + 文件名、无引号），按带扩展名的文件名认。
+# 2026-10-10 实测非图片文档改成「移除 a.docx」（空格 + 文件名、无引号），图片仍为「移除“a.png”」。
+# 2026-12-09 统一用 _parseUpBtn() 同时驱动识别、计数、回读与删除：
+# ① 显式排除中英文粘贴文本卡片按钮；② 引号严格成对剥离，不误吃「移除 “三联体”...pdf」文件名自带的开头引号；
+# ③ 无引号形式放宽扩展名长度，无扩展名文件（如 Makefile）用卡片自身可见文本行二次确认，防误点无关控件。
 _UPLOADS_JS = """
     const _upComposer = """ + _COMPOSER + """;
     const _upForm = _upComposer && _upComposer.closest('form');
-    const _upBtns = () => (_upForm ? [..._upForm.querySelectorAll('button,[role=button]')] : [])
-        .filter(b => /^(移除文件|Remove file|移除[“"]|Remove [“"])/.test(b.getAttribute('aria-label') || '')
-                  || /^(移除|Remove) .+\\.[A-Za-z0-9]{1,8}$/.test(b.getAttribute('aria-label') || ''));
-    const _upNames = () => _upBtns().map(
-        b => (b.getAttribute('aria-label') || '').replace(/^(移除文件|Remove file)\s*\d*\s*[:：]\s*/, '').replace(/^(移除|Remove)\s*[“"]/, '').replace(/[”"]$/, '').replace(/^(移除|Remove) /, ''));
+    const _upCardLines = b => ((b.parentElement && b.parentElement.innerText) || '')
+        .split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
+    const _parseUpBtn = b => {
+        const lbl = (b.getAttribute('aria-label') || '').trim();
+        if (!lbl || /^(移除粘贴的文本附件|Remove pasted text(?: attachment)?)$/i.test(lbl)) return null;
+        let m = lbl.match(/^(?:移除文件|Remove file)\\s*\\d*\\s*[:：]\\s*(.+)$/);
+        if (m) return m[1].trim() || null;
+        m = lbl.match(/^移除“(.+)”$/) || lbl.match(/^移除"(.+)"$/);
+        if (m) return m[1];
+        m = lbl.match(/^Remove\\s+“(.+)”$/) || lbl.match(/^Remove\\s+"(.+)"$/);
+        if (m) {
+            const raw = lbl.replace(/^Remove\\s+/, '');
+            return _upCardLines(b).includes(raw) ? raw : m[1];
+        }
+        m = lbl.match(/^(?:移除|Remove) (.+)$/);
+        if (m) {
+            const name = m[1];
+            if (/\\.[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/.test(name) || _upCardLines(b).includes(name))
+                return name;
+        }
+        return null;
+    };
+    const _upEntries = () => (_upForm ? [..._upForm.querySelectorAll('button,[role=button]')] : [])
+        .map(b => [b, _parseUpBtn(b)]).filter(x => x[1] !== null);
+    const _upBtns = () => _upEntries().map(x => x[0]);
+    const _upNames = () => _upEntries().map(x => x[1]);
     // 注意：卡片里那个转圈**不能**当就绪判据。实测它在上传完成之后才出现
     // （卡片先转圈消失 →3s→ 又回来），而且长期不消失；带着它按发送照样能发出去
     // （实测 1s 拿到 URL）。它是上传完成后的二次处理指示，不是「还没传完」。
 """
 
-# 续聊页会保留另一份隐藏 form；全页第一个通用文件框可能属于它，上传后没有卡片。
-# 只取实际 composer 所属 form，再挑 accept 最宽的文件框，不维护类型白名单。
-_FILE_INPUT = """(() => {
+# 续聊页会保留另一份隐藏 form；首页 form 内也有 4 个 file input（拍照/照片视频/照片/通用附件）。
+# 只取实际 composer 所属 form 中未禁用的框，优先通用附件框（附加文件 / accept 为空），
+# 多文件请求强制要求 multiple；非图片绝不退回 image/* 框。
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+_IMAGE_MIME_BY_EXT = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _file_input_js(need_multiple=False, images_only=False, required_exts=None):
+    req_multi = "true" if need_multiple else "false"
+    if required_exts is not None:
+        exts = sorted({e.lower() for e in required_exts})
+        all_img = bool(exts) and all(e in _IMAGE_MIME_BY_EXT for e in exts)
+        req_pairs = [[e, _IMAGE_MIME_BY_EXT[e]] for e in exts] if all_img else []
+    else:
+        all_img = bool(images_only)
+        req_pairs = [["", "image/*"]] if all_img else []
+    img_only = "true" if all_img else "false"
+    pairs_js = json.dumps(req_pairs, ensure_ascii=False)
+    return """(() => {
     const composer = """ + _COMPOSER + """;
     const form = composer && composer.closest('form');
-    return form ? [...form.querySelectorAll('input[type=file]')]
-        .sort((a, b) => (a.accept ? 1 : 0) - (b.accept ? 1 : 0))[0] : null;
+    if (!form) return null;
+    const isGeneric = i => {
+        const a = (i.accept || '').trim();
+        return !a || a.split(',').some(t => t.trim() === '*/*');
+    };
+    const reqPairs = """ + pairs_js + """;
+    const acceptsAllImages = i => {
+        if (!""" + img_only + """) return false;
+        const toks = (i.accept || '').split(',').map(t => t.trim().toLowerCase()).filter(Boolean);
+        if (!toks.length) return true;
+        return reqPairs.every(([ext, mime]) =>
+            toks.includes('image/*') || toks.includes(mime) || (ext && toks.includes(ext))
+        );
+    };
+    const isAttachLabel = i => /^(附加文件|Attach files?)$/i.test((i.getAttribute('aria-label') || '').trim());
+    // 先按本次具体文件类型和 multiple 过滤，绝不让不兼容 accept 的输入框凭标签抢占。
+    const compat = [...form.querySelectorAll('input[type=file]')]
+        .filter(i => !i.disabled && (!""" + req_multi + """ || i.multiple)
+                  && (isGeneric(i) || acceptsAllImages(i)));
+    if (!compat.length) return null;
+    return compat.find(i => isGeneric(i) && isAttachLabel(i))
+        || compat.find(isGeneric)
+        || compat.find(isAttachLabel)
+        || compat[0];
 })()"""
 
+
+_FILE_INPUT = _file_input_js(False, False)
+
 MAX_ATTACHMENTS = 10          # ChatGPT 单条消息的上限，先拦住免得白等一场
+
+
+def _name_matches(expected_name, actual_name):
+    if actual_name == expected_name:
+        return True
+    p = Path(expected_name)
+    if not p.suffix:
+        pat = re.escape(expected_name) + r"(?:\s*\(\d+\))+"
+        return re.fullmatch(pat, actual_name) is not None
+    stem, suffix = p.stem, p.suffix
+    if suffix.lower() in _IMAGE_EXTS:
+        # 2026-12-09 实测 ChatGPT 上传完成阶段可能把 PNG/JPEG 转码为 .webp 并附加同名编号 (N)
+        ap = Path(actual_name)
+        if ap.suffix.lower() in _IMAGE_EXTS:
+            pat = re.escape(stem) + r"(?:\s*\(\d+\))*"
+            return re.fullmatch(pat, ap.stem) is not None
+        return False
+    pat = re.escape(stem) + r"(?:\s*\(\d+\))+" + re.escape(suffix)
+    return re.fullmatch(pat, actual_name) is not None
+
+
+def _match_upload_names(paths, got):
+    """完整 basename 一对一配对校验：精确匹配优先，剩余候选做顺序无关的二分图匹配。"""
+    pool = list(got)
+    unmatched = []
+    for p in paths:
+        want = Path(p).name
+        idx = next((i for i, g in enumerate(pool) if g == want), None)
+        if idx is not None:
+            pool.pop(idx)
+        else:
+            unmatched.append(want)
+    if not unmatched:
+        return [], pool
+    adj = [[j for j, g in enumerate(pool) if _name_matches(want, g)] for want in unmatched]
+    match_r = [-1] * len(pool)
+
+    def _dfs(u, seen):
+        for v in adj[u]:
+            if seen[v]:
+                continue
+            seen[v] = True
+            if match_r[v] == -1 or _dfs(match_r[v], seen):
+                match_r[v] = u
+                return True
+        return False
+
+    matched_l = set()
+    for u in range(len(unmatched)):
+        if _dfs(u, [False] * len(pool)):
+            matched_l.add(u)
+    missing = [want for i, want in enumerate(unmatched) if i not in matched_l]
+    extra = [g for j, g in enumerate(pool) if match_r[j] == -1]
+    return missing, extra
+
+
+def verify_uploads(page, paths):
+    """发送前只读复验：确认页面上传件集合与本轮期望一一对应（含零附件校验）。"""
+    guard_host(page)
+    got = upload_names(page)
+    missing, extra = _match_upload_names(paths, got)
+    if missing or extra:
+        raise UploadMismatch(f"上传件对不上：缺 {missing}，多余 {extra}（页面上是 {got}）")
+    return got
 
 
 def count_uploads(page):
@@ -642,20 +840,50 @@ def upload_names(page):
     return page.evaluate("(() => {" + _UPLOADS_JS + " return _upNames(); })()", timeout=20) or []
 
 
-def drop_uploads(page, timeout=30):
+def _upload_probe(page, finder_js):
+    """只读诊断：检查当前上传框状态与表单内上传活动迹象。"""
+    return page.evaluate("(() => {" + _UPLOADS_JS + """
+        const el = (""" + finder_js + """);
+        const act = _upForm ? _upForm.querySelectorAll(
+            '[role=progressbar], svg.animate-spin, img[src^="blob:"], img[src*="backend-api/estuary"], img[src*="oaiusercontent"]'
+        ).length : 0;
+        return {
+            cards: _upBtns().length,
+            has_activity: act > 0,
+            activity_nodes: act,
+            input: el ? {
+                aria: el.getAttribute('aria-label') || '',
+                accept: el.accept || '',
+                multiple: !!el.multiple,
+                disabled: !!el.disabled,
+                files_len: el.files ? el.files.length : -1,
+            } : null,
+        };
+    })()""", timeout=20)
+
+
+def drop_uploads(page, timeout=30, root_only=False):
     """清掉输入框里遗留的上传件。返回清完之后还剩几个。
 
     和遗留附件卡片同样的道理：留着不清就会把上一个作业的文件一起发出去，
     而且还返回成功。这里只点每张卡片自己的移除键，不碰别的控件。
+    root_only=True 时每次点击前同步复核仍处于安全根首页，页面变成对话或生成中立即中止。
     """
     guard_host(page)
-    return page.evaluate("(async () => {" + _UPLOADS_JS + """
+    res = page.call_fn(_UPLOADS_JS + _MESSAGES_JS + _SAFE_ROOT_JS + """
+        const rootOnly = !!(ARG && ARG.root_only);
         for (let i = 0; i < 12 && _upBtns().length; i++) {
+            if (rootOnly && !_safeRoot()) return {aborted: true, left: _upBtns().length};
             _upBtns()[0].click();
             await new Promise(r => setTimeout(r, 400));
         }
-        return _upBtns().length;
-    })()""", timeout=timeout)
+        return {aborted: false, left: _upBtns().length};
+    """, {"root_only": bool(root_only)}, timeout=timeout)
+    if isinstance(res, dict):
+        if res.get("aborted"):
+            raise CdpError("页面已不是可安全清理的未发首页，保留现场，未清理")
+        return res.get("left", 0)
+    return res
 
 
 def attach_files(page, paths, timeout=180):
@@ -668,39 +896,82 @@ def attach_files(page, paths, timeout=180):
     所以只认「卡片数正好 +N 且连续两次读数一致」，不用固定 sleep。
     发送按钮不能当就绪信号——它在上传开始前就是可用的（实测 t=1s 即 True）。
 
-    就绪判据只有两条：卡片数正好 +N 且连续两次稳定，加上文件名对得上。
-    别拿卡片里的转圈当判据——见 _UPLOADS_JS 里的注释，那是上传完成之后
-    才出现的二次处理指示，长期不灭，用它当判据会把好端端的附件判成没传完。
+    就绪判据只有两条：卡片数正好 +N 且连续两次稳定，加上文件名一对一对得上。
+    若首传满 15s 仍零卡片且表单内零上传活动迹象，按用户策略清空 input.value 后重投 1 次。
     """
     if len(paths) > MAX_ATTACHMENTS:
         raise CdpError(f"一次最多 {MAX_ATTACHMENTS} 个附件，给了 {len(paths)} 个")
+    guard_host(page)
     left = drop_uploads(page)
     if left:
         raise CdpError(f"输入框里有清不掉的遗留上传件（{left} 个），"
                        "拒绝在脏页面上提交——否则会把别人的文件一起发出去")
     want = len(paths)
-    page.set_file_input(_FILE_INPUT, paths)
+    exts = [Path(p).suffix.lower() for p in paths]
+    images_only = bool(exts) and all(e in _IMAGE_EXTS for e in exts)
+    finder = _file_input_js(need_multiple=want > 1, images_only=images_only, required_exts=exts)
+    _wait(page, "!!" + finder, "文件输入框就绪", min(30, timeout))
+    guard_host(page)
+    base_probe = _upload_probe(page, finder) or {}
+    sel_info = base_probe.get("input")
+    base_act = base_probe.get("activity_nodes", 0)
+    page.set_file_input(finder, paths)
 
-    deadline = time.time() + timeout
-    stable = last = 0
-    while time.time() < deadline:
+    started = time.monotonic()
+    deadline = started + timeout
+    stable = last = max_seen = 0
+    first_card_s = None
+    retried = False
+    diag_15s = None
+    while time.monotonic() < deadline:
         time.sleep(1)
         n = count_uploads(page)
+        if n > max_seen:
+            max_seen = n
+        if n > 0 and first_card_s is None:
+            first_card_s = round(time.monotonic() - started, 1)
         stable = stable + 1 if n == last else 0
         last = n
         if n >= want and stable >= 2:
             break
+        if diag_15s is None and (time.monotonic() - started) >= 15:
+            try:
+                diag_15s = _upload_probe(page, finder)
+            except (CdpError, OSError):
+                diag_15s = {"probe_failed": True}
+            if (not retried and max_seen == 0 and n == 0
+                    and not diag_15s.get("probe_failed")
+                    and diag_15s.get("activity_nodes", 0) <= base_act
+                    and not diag_15s.get("cards")):
+                guard_host(page)
+                # 15s 当下若表单短暂卸载导致 input=None，等输入框回挂后再重新核对卡片与活动，
+                # 防止首传卡片在第 16s 已出现仍盲目重投。
+                if diag_15s.get("input") is None:
+                    _wait(page, "!!" + finder, "文件输入框就绪", min(15, max(1, deadline - time.monotonic())))
+                    diag_15s = _upload_probe(page, finder) or {"probe_failed": True}
+                if (not diag_15s.get("probe_failed")
+                        and diag_15s.get("input") is not None
+                        and not diag_15s.get("cards")
+                        and diag_15s.get("activity_nodes", 0) <= base_act
+                        and count_uploads(page) == 0):
+                    cleared = page.evaluate(
+                        "(() => { const el = (" + finder + "); if (!el) return false; el.value = ''; return el.files.length === 0; })()",
+                        timeout=15,
+                    )
+                    if cleared and count_uploads(page) == 0:
+                        guard_host(page)
+                        page.set_file_input(finder, paths)
+                        retried = True
     else:
-        raise CdpError(f"等待超时（{timeout}s）：上传件只就位 {last}/{want} 个")
+        raise CdpError(
+            f"等待超时（{timeout}s）：上传件只就位 {last}/{want} 个"
+            f"（input={sel_info}, retried={retried}, max_seen={max_seen}, "
+            f"first_card_s={first_card_s}, diag15={diag_15s}）"
+        )
     if last != want:
         raise CdpError(f"上传件数量对不上：就位 {last} 个，期望 {want} 个")
 
-    # 名字也核一遍。ChatGPT 会给重名文件加 (1) 后缀，所以只比对主干。
-    got = upload_names(page)
-    missing = [Path(p).name for p in paths
-               if not any(Path(p).stem in g for g in got)]
-    if missing:
-        raise CdpError(f"上传件名字对不上，缺：{missing}（页面上是 {got}）")
+    got = verify_uploads(page, paths)
     return {"count": last, "names": got}
 
 
@@ -708,10 +979,12 @@ def count_chips(page):
     return page.evaluate("(() => {" + _CHIPS_JS + " return chips(); })()", timeout=20)
 
 
-def drop_chips(page):
+def drop_chips(page, root_only=False):
     """清掉输入框里遗留的附件。返回清完之后还剩几个。"""
     guard_host(page)
-    state = page.call_fn(_DROP_CHIPS_JS.replace("ARG", "null"), None, timeout=60)
+    state = page.call_fn(_DROP_CHIPS_JS, {"root_only": bool(root_only)}, timeout=60)
+    if state.get("why") == "not_safe_root":
+        raise CdpError("页面已不是可安全清理的未发首页，保留现场，未清理")
     if state.get("why") == "composer_clear_failed":
         raise CdpError("输入框清空失败，保留残留内容；未粘贴、未发送")
     return state
@@ -734,9 +1007,13 @@ def inspect_draft_state(page):
     return state
 
 
+def safe_root_draft(state):
+    return (state["root_path"] and state["has_composer"]
+            and not state["messages"] and not state["generating"])
+
+
 def blank_draft(state):
-    return (state["root_path"] and state["has_composer"] and not state["messages"]
-            and not state["generating"] and not state["text_len"]
+    return (safe_root_draft(state) and not state["text_len"]
             and not state["chips"] and not state["uploads"])
 
 
@@ -799,15 +1076,20 @@ def reuse_pending_chat(pending, timeout=PAGE_TIMEOUT):
 
 
 def clear_verified_draft(page):
-    """调用方已经核验归属；清空旧内容后按当前源文件重新准备，绝不发送缓存附件。"""
-    guard_host(page)
-    if drop_uploads(page):
+    """调用方已经核验归属；每步删除前与循环内部均同步复核仍为安全未发首页，绝不清理已进入对话或生成中的页面。"""
+    def _require_safe_root():
+        guard_host(page)
+        if not safe_root_draft(inspect_draft_state(page)):
+            raise CdpError("页面已不是可安全清理的未发首页，保留现场，未清理")
+
+    _require_safe_root()
+    if drop_uploads(page, root_only=True):
         raise CdpError("已核验草稿的上传件未清空，已停止")
-    guard_host(page)
-    if drop_chips(page).get("chips"):
+    _require_safe_root()
+    if drop_chips(page, root_only=True).get("chips"):
         raise CdpError("已核验草稿的文本附件未清空，已停止")
-    guard_host(page)
-    _paste(page, "", clear=True)
+    _require_safe_root()
+    _paste(page, "", clear=True, root_only=True)
     if not blank_draft(inspect_draft_state(page)):
         raise CdpError("已核验草稿未完全清空，已停止")
 
@@ -835,11 +1117,13 @@ def cleanup_empty_chat(target_id, page=None):
             attached.close()
 
 
-def _paste(page, text, clear, budget=20000, timeout=90):
+def _paste(page, text, clear, budget=20000, timeout=90, root_only=False):
     guard_host(page)
-    got = page.call_fn(_PASTE_JS, {"text": text, "clear": clear, "budget": budget},
+    got = page.call_fn(_PASTE_JS, {"text": text, "clear": clear, "budget": budget, "root_only": bool(root_only)},
                        timeout=timeout)
     if not got.get("ok"):
+        if got.get("why") == "not_safe_root":
+            raise CdpError("页面已不是可安全清理的未发首页，保留现场，未清理")
         if got.get("why") == "composer_clear_failed":
             raise CdpError("输入框清空失败，保留残留内容；未粘贴、未发送")
         raise CdpError(f"正文注入失败：{got.get('why')}")
@@ -917,7 +1201,7 @@ class SendNotTaken(CdpError):
     """尚未点击，或点击后确证未发送；页面就绪后可重试。"""
 
 
-def send(page, confirm=12):
+def send(page, confirm=12, expected_uploads=None):
     """点发送，并确认它真的生效了。
 
     只点不验的代价：2026-08-26 一个 Pro 档作业带附件提交，点击没落到实处，
@@ -952,15 +1236,35 @@ def send(page, confirm=12):
 
     # 判据一律跟点击前的基线比，不能用绝对值：续聊时 URL 本来就是 /c/...、
     # 本来就有用户消息，用绝对判据的话点击之前就"已发送"，校验形同虚设。
-    base = json.loads(page.evaluate(_SENT_JS, timeout=20))
-    # 附件卡片已出现后，发送按钮仍可能短暂禁用；首次点击前等它就绪，避免重传循环。
-    deadline = time.monotonic() + PAGE_TIMEOUT
-    while (base["send"] and not base["enabled"] and not base["stop"]
-           and _has_payload(base) and time.monotonic() < deadline):
-        time.sleep(0.25)
+    try:
         base = json.loads(page.evaluate(_SENT_JS, timeout=20))
+        # 附件卡片已出现后，发送按钮仍可能短暂禁用；首次点击前等它就绪，避免重传循环。
+        deadline = time.monotonic() + PAGE_TIMEOUT
+        while (base["send"] and not base["enabled"] and not base["stop"]
+               and _has_payload(base) and time.monotonic() < deadline):
+            time.sleep(0.25)
+            base = json.loads(page.evaluate(_SENT_JS, timeout=20))
+    except (CdpError, OSError) as e:
+        raise SendNotTaken(f"发送前读取页面状态失败；未点击发送：{e}") from e
     if base["stop"] or not base["enabled"] or not _has_payload(base):
         raise SendNotTaken("发送前仍在生成或找不到发送控件；未点击发送")
+
+    def _verify_names(got):
+        if expected_uploads is None:
+            return
+        missing, extra = _match_upload_names(expected_uploads, got)
+        if missing or extra:
+            raise SendNotTaken(
+                f"发送前附件复验失败，未点击发送：上传件对不上：缺 {missing}，多余 {extra}（页面上是 {got}）"
+            )
+
+    def _verify_before_click():
+        if expected_uploads is None:
+            return
+        try:
+            verify_uploads(page, expected_uploads)
+        except (CdpError, OSError) as e:
+            raise SendNotTaken(f"发送前附件复验失败，未点击发送：{e}") from e
 
     def _sent(st):
         # 任意一条成立就说明这一发已经出去了，绝不能再点。
@@ -973,13 +1277,36 @@ def send(page, confirm=12):
                 or st["users"] > base["users"]
                 or (st["stop"] and not base["stop"])
                 or (base["send"] and not st["send"]))
+    # 先等按钮可命中，再在同一次 JS 原子快照里同时读取可见性、按钮坐标与当前上传件名，
+    # 消除 hit_point 与 verify_uploads 之间的窗口；此时尚未派发任何点击，异常均属 SendNotTaken。
     try:
-        page.click_js(_SEND_BTN, "发送按钮")
-    except CdpError as e:
-        # click_js 先 wait_hittable；这个错误发生时尚未派发任何点击。
-        if str(e) == "定位失败：发送按钮":
-            raise SendNotTaken("发送按钮未就绪；未点击发送") from e
-        raise
+        page.wait_hittable(_SEND_BTN, "发送按钮")
+        guard_host(page)
+        snap = page.evaluate("(() => {" + _UPLOADS_JS + """
+            const vis = document.visibilityState;
+            const el = (""" + _SEND_BTN + """);
+            let box = null;
+            if (el) {
+                const r = el.getBoundingClientRect();
+                if (r.width && r.height) {
+                    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                    const top = (x >= 0 && y >= 0 && x < innerWidth && y < innerHeight)
+                        ? document.elementFromPoint(x, y) : null;
+                    if (top && (top === el || el.contains(top))) box = {x, y};
+                }
+            }
+            return {vis, box, uploads: _upNames()};
+        })()""", timeout=20)
+    except (CdpError, OSError) as e:
+        raise SendNotTaken(f"发送前检查按钮与附件失败；未点击发送：{e}") from e
+    _verify_names(snap.get("uploads") or [])
+    if snap.get("vis") == "hidden":
+        page.evaluate(f"(() => {{ const el = ({_SEND_BTN}); "
+                      f"return el ? {page._JS_CLICK}(el) : false; }})()")
+    elif snap.get("box"):
+        page.click_point(snap["box"]["x"], snap["box"]["y"])
+    else:
+        raise SendNotTaken("发送按钮在点击前不可命中；未点击发送")
 
     def _wait(sec):
         end = time.time() + sec
@@ -1008,6 +1335,8 @@ def send(page, confirm=12):
     final = json.loads(page.evaluate(_SENT_JS, timeout=20))
     if _sent(final):
         return
+    # 补点前再次确认当前上传件集合与本轮期望一致；此时确证首点未发出。
+    _verify_before_click()
     # 换页内事件派发——坐标点击在后台标签页上偶尔会丢。
     # 2026-11-26 新版发送按钮改为 <button type="submit"> + <form onSubmit>：
     # 先补齐指针前置事件，submit 按钮走原生 b.click() 以同时尊重 React onClick 守卫
@@ -1228,11 +1557,22 @@ def fetch_image(page, src):
 
 
 def save_failed_page(page, directory):
-    snapshot = page.call('Accessibility.getFullAXTree', {})
-    (directory / 'failed-snapshot.txt').write_text(
-        json.dumps(snapshot, ensure_ascii=False, indent=2), encoding='utf-8')
-    shot = page.call('Page.captureScreenshot', {'format': 'webp'})
-    (directory / 'failed-page.webp').write_bytes(base64.b64decode(shot['data']))
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    errs = []
+    try:
+        snapshot = page.call('Accessibility.getFullAXTree', {})
+        (directory / 'failed-snapshot.txt').write_text(
+            json.dumps(snapshot, ensure_ascii=False, indent=2), encoding='utf-8')
+    except (CdpError, OSError) as e:
+        errs.append(f"failed-snapshot.txt: {e}")
+    try:
+        shot = page.call('Page.captureScreenshot', {'format': 'webp'})
+        (directory / 'failed-page.webp').write_bytes(base64.b64decode(shot['data']))
+    except (CdpError, OSError) as e:
+        errs.append(f"failed-page.webp: {e}")
+    if errs:
+        raise CdpError("保存失败现场不完整：" + "；".join(errs))
 
 
 def attach_or_open(page_id, conversation_url, timeout=PAGE_TIMEOUT, on_reopen=None):
