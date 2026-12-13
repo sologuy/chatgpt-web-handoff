@@ -71,7 +71,7 @@ $CGH new --action review --attach ./bug.png --attach ./trace.log -- <要审什�
 - `--` 之后**原样照抄用户那句话**，不要概括、不要润色、不要translate。
   这句话会被冻结进 `intent.json` 并带哈希，后续任何环节改动它都会被拒绝，
   档位交叉校验也是拿它做的信源。
-- GPT-6.2 Astra 五个档位：`轻度`（`light`）/ `高`（`high`）/ `极高`（`xhigh`）/ `最高`（`max`）/ `pro`；保留 `极速`（`instant`）/ `中级`（`medium`）兼容旧模型，不静默跨档映射。没有 `auto` 这一档。
+- GPT-6.2 Astra / GPT-6.3 系列五个档位：`轻度`（`light`）/ `高`（`high`）/ `极高`（`xhigh`）/ `最高`（`max`）/ `pro`；保留 `极速`（`instant`）/ `中级`（`medium`）兼容旧模型，不静默跨档映射。没有 `auto` 这一档。
 - `Pro` 只在明确的档位/模型使用语境中识别；`MacBook Pro`、`Yoga Slim 7 Pro` 等设备名不覆盖中文档位指令。
 - 审查对象会被冻结进 `intent.json` 并带哈希，`submit` 会校验它原样出现在 `request.md`
   的「目标」节里——防的是建完作业之后正文被改跑题，不是防你写。
@@ -209,7 +209,7 @@ $CGH backfill                                # 补本仓库缺失事件（按 id
 有效结果哨兵；原始回答存在时还须解析一致。补漏不改原件、不推断 outcome。
 账本写失败会向 stderr 告警；已发送的 handoff 不因此重投，核对后再补漏。
 
-模型必须在 `bin/cgh_web.py` 的 `EXPECTED_MODELS` 允许列表内（当前包含 `默认` / `Default` / `GPT-6` / `GPT-6.2 Astra` / `GPT-6.2 Sol` 等），每次 submit 都会实测精确选中项回读（未识别到选中项也会阻断）。本 Skill 只调推理强度，不切模型。
+模型必须在 `bin/cgh_web.py` 的 `EXPECTED_MODELS` 允许列表内（当前包含 `默认` / `Default` / `GPT-6` / `GPT-6.2 Astra` / `GPT-6.2 Sol` / `GPT-6.3` / `GPT-6.3 Astra` 等），每次 submit 都会实测精确选中项回读（未识别到选中项也会阻断）。本 Skill 只调推理强度，不切模型。
 
 **并发**：作业闸门是按仓库算的，不同仓库可以同时跑，互不阻塞。
 但 ChatGPT 的推理强度是账号级共享偏好，所以 `cgh` 与同仓 `cgimg` 共用全机提交锁，
@@ -245,6 +245,7 @@ $CGH backfill                                # 补本仓库缺失事件（按 id
 | `ui_changed` + 「上传件」字样 | 附件传不上去或有清不掉的遗留上传件 | 让用户看一眼那个标签页的输入框。**不要重试**，重试会把文件重复传上去 |
 | `rate_limited` | 撞额度 | **不自动重投** |
 | `inject_mismatch` | 正文粘进去了，但落入的字数与预期对不上 | 报出两个数字。**不要直接重投**——先确认是不是正文里有会被 UI 改写的内容（URL 会被转成 pill、显示时藏掉 scheme+host）。这条报错本身也可能是 cgh 的量法过时了 |
+| `inject_collapsed` | 发送前内联正文或附件尾注发生变化，缺内联输出格式指令 | 本次**未发送、不消耗额度**；核对页面草稿后可重跑 `submit`（新建作业保留原可信快照） |
 | `no_sentinel` | 已完成的回复缺有效格式 | 原文已存；网页补全后可 `wait --resume` 重收，保留不同的旧原文。不要补字段或重新发送 |
 | `not_submitted` | 作业尚未发送 | 状态未改；填好 request.md 后执行 submit |
 | `full_page_input` | 手工 parse 混入用户模板与助手回合 | 文件未改；从原网页 `wait --resume` 收取，或只复制对应助手消息 |
