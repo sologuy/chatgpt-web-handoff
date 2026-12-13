@@ -18,6 +18,7 @@ import json
 import os
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -75,13 +76,24 @@ def _image_type(raw):
     raise ValueError("返回内容不是可识别的 PNG/JPEG/WebP/GIF 图片")
 
 
-def _save_images(page, images, output, is_file, job_id):
+def _is_drift_msg(msg, exc=None):
+    if exc is not None and isinstance(exc, web.WrongPage):
+        return True
+    s = str(msg or "")
+    return any(tok in s for tok in (
+        "目标对话", "预期对话", "页面路径", "白名单域名",
+        "wrong_conversation:", "wrong_host:",
+    ))
+
+
+def _save_images(page, images, output, is_file, job_id, expected_url_path=None):
     saved, failed = [], []
-    for i, im in enumerate(images, 1):
-        i = im.get("index", i)
+    web.require_host_and_path(page, expected_url_path, "保存图片")
+    for pos, im in enumerate(images):
+        i = im.get("index", pos + 1)
         dst = None
         try:
-            data = web.fetch_image(page, im["src"])
+            data = web.fetch_image(page, im["src"], expected_url_path=expected_url_path)
             if not data.get("ok"):
                 raise ValueError(data.get("why", "fetch_failed"))
             raw = base64.b64decode(data["b64"], validate=True)
@@ -105,8 +117,20 @@ def _save_images(page, images, output, is_file, job_id):
                           "w": im["w"], "h": im["h"], "mime": mime,
                           "sha256": hashlib.sha256(raw).hexdigest()})
         except (cdp.CdpError, OSError, ValueError, KeyError) as exc:
-            failed.append({"index": i, "error": type(exc).__name__, "message": str(exc)[:300],
+            full_msg = web._redact_secrets(exc)
+            is_drift = _is_drift_msg(full_msg, exc)
+            msg = (f"页面离开目标对话或域名：{full_msg}" if is_drift and not full_msg.startswith("页面离开目标对话或域名") else full_msg)[:300]
+            failed.append({"index": i, "error": type(exc).__name__, "message": msg,
                            "path": str(dst) if dst else None})
+            if is_drift:
+                for rem_pos, rem in enumerate(images[pos + 1:], pos + 2):
+                    failed.append({
+                        "index": rem.get("index", rem_pos),
+                        "error": type(exc).__name__,
+                        "message": f"页面离开目标对话或域名，中止后续保存：{msg}"[:300],
+                        "path": None,
+                    })
+                break
     return saved, failed
 
 
@@ -144,19 +168,33 @@ def run(a, meta):
         if not web.safe_root_draft(draft):
             raise ImageError("ui_changed", "新选页面不是空白首页，保留现场，未清理")
         if not web.blank_draft(draft):
-            web.clear_verified_draft(page)
+            web.clear_verified_draft(
+                page,
+                expected_uploads=draft["uploads"],
+                expected_text_sha256=draft["text_sha256"],
+                expected_chips=draft["chips"],
+                expected_chip_ids=draft["chip_ids"],
+                expected_chip_hashes=draft["chip_hashes"],
+                expected_chip_base_hashes=draft.get("chip_base_hashes"),
+                expected_chip_label_flags=draft.get("chip_label_flags"),
+                expected_dom_token=draft.get("dom_token"),
+                expected_url_path="/",
+                allow_any_handoff=True,
+            )
         if refs:
-            web.attach_files(page, refs)
+            web.attach_files(page, refs, expected_url_path="/")
         before = [im["src"] for im in web.read_image_state(page)["images"]]
-        web.inject(page, meta["prompt"])
+        inj = web.inject(page, meta["prompt"], require_clean=True, expected_url_path="/")
 
         with BrowserLock():
             web.guard_host(page)
             cfg = web.configure(page, EFFORT)
             meta.update(effort_actual=cfg["effort_actual"], model=cfg["model"])
-            if (not cfg["model"] or cfg["model"] not in web.EXPECTED_MODELS) and not a.allow_model_drift:
+            if not cfg["model"]:
+                raise ImageError("ui_changed", "定位失败：模型菜单未读出唯一已选中模型")
+            if cfg["model"] not in web.EXPECTED_MODELS and not a.allow_model_drift:
                 raise ImageError("model_changed",
-                                 f"模型不在允许列表 {web.EXPECTED_MODELS}，实测 {cfg['model'] or '未识别'}")
+                                 f"模型不在允许列表 {web.EXPECTED_MODELS}，实测 {cfg['model']}")
             web.guard_host(page)
             settled = web.read_effort(page)
             if settled not in web._labels(EFFORT):
@@ -165,19 +203,37 @@ def run(a, meta):
             print(json.dumps({"event": "send_attempted", "id": meta["id"],
                               "page_id": meta["page_id"], "at": meta["send_attempted_at"]}),
                   file=sys.stderr, flush=True)
+            inj_mode = inj.get("expected_mode") or inj.get("mode")
+            prompt_if_inline = meta["prompt"] if inj_mode == "inline" else None
             try:
-                web.send(page, expected_uploads=refs)
-                meta["conversation_url"] = web.wait_conversation_url(page, timeout=90)
+                web.send(page, expected_uploads=refs,
+                         expected_mode=inj_mode,
+                         expected_chips=inj.get("expected_chips", inj.get("chips_after", 0)),
+                         expected_text_sha256=inj.get("text_sha256"),
+                         expected_chip_hashes=inj.get("chip_hashes"),
+                         expected_chip_base_hashes=inj.get("chip_base_hashes"),
+                         expected_chip_label_flags=inj.get("chip_label_flags"),
+                         expected_url_path="/",
+                         expected_prompt=prompt_if_inline)
+                meta["conversation_url"] = web.wait_conversation_url(
+                    page, timeout=90, expected_prompt=prompt_if_inline,
+                    expected_attachment=(inj_mode != "inline"),
+                    expected_card_prompt=(meta["prompt"] if inj_mode != "inline" else None),
+                    require_first_turn=True)
+            except web.PreSendWrongPage as exc:
+                meta["send_attempted_at"] = None
+                raise ImageError("wrong_page", web._redact_secrets(exc)) from exc
             except web.SendNotTaken as exc:
                 meta["send_attempted_at"] = None
-                raise ImageError("send_not_taken", str(exc)) from exc
+                raise ImageError("send_not_taken", web._redact_secrets(exc)) from exc
             except Exception as exc:
-                raise ImageError("send_unknown", f"已跨发送边界，发送结果不确定：{exc}") from exc
+                raise ImageError("send_unknown", f"已跨发送边界，发送结果不确定：{web._redact_secrets(exc)}") from exc
 
+        want_conv_path = web._norm_url_path(urlsplit(meta["conversation_url"]).path)
         deadline = time.monotonic() + a.timeout
         stable = None
         while time.monotonic() < deadline:
-            state = web.read_image_state(page, before, MIN_SIDE, a.max)
+            state = web.read_image_state(page, before, MIN_SIDE, a.max, expected_url_path=want_conv_path, expected_users=1)
             if not state["has_composer"] and not state["has_send_btn"]:
                 raise ImageError("ui_changed", "找不到输入框与发送按钮，无法判断生成状态")
             if not state["has_messages"] and not state["generating"]:
@@ -193,9 +249,18 @@ def run(a, meta):
             time.sleep(min(a.interval, max(0, deadline - time.monotonic())))
         else:
             raise ImageError("timeout", f"等待 {a.timeout}s 未取得完整图片",
-                             assistant_text=web.read_full(page)[-400:])
+                             assistant_text=web._redact_secrets(web.read_full(page))[-400:])
 
-        saved, failed = _save_images(page, images, output, is_file, meta["id"])
+        saved, failed = _save_images(page, images, output, is_file, meta["id"], expected_url_path=want_conv_path)
+        try:
+            web.require_host_and_path(page, want_conv_path, "保存图片完成校验")
+        except (cdp.CdpError, OSError) as exc:
+            drift_seen = any(
+                f.get("error") == "WrongPage" or _is_drift_msg(f.get("message") or "")
+                for f in failed
+            )
+            if not drift_seen:
+                failed.append({"index": None, "error": type(exc).__name__, "message": web._redact_secrets(exc)[:300], "path": None})
         failed.extend(state["failed_images"])
         if failed:
             raise ImageError("image_download_failed", "部分或全部图片未能保存，页面已保留",
@@ -214,21 +279,29 @@ def run(a, meta):
             code, extra = "wrong_page", {}
         else:
             code, extra = ("open_failed" if page is None else "ui_changed"), {}
-        payload = {"ok": False, "error": code, "message": str(exc), **extra}
+        safe_msg = web._redact_secrets(exc)
+        payload = {"ok": False, "error": code, "message": safe_msg, **extra}
         if meta.get("send_attempted_at"):
             payload["hint"] = "已尝试发送，请检查保留的会话；不要重新提交以免重复生成"
         elif meta.get("page_id"):
             payload["hint"] = "尚未发送，页面保留；先检查现场再决定重试"
-        _ledger("image_failed", meta, error=code, message=str(exc)[:300],
+        _ledger("image_failed", meta, error=code, message=safe_msg[:300],
                 images=payload.get("images", []), failed_images=payload.get("failed_images", []))
         if page is not None and code == "ui_changed":
-            diagnostics = Path.home() / ".cgh" / "diagnostics" / meta["id"]
             try:
-                web.save_failed_page(page, diagnostics)
-                payload["diagnostics"] = str(diagnostics)
-            except (cdp.CdpError, OSError) as se:
-                payload["diagnostics"] = str(diagnostics)
-                payload["diagnostics_warning"] = str(se)
+                web.guard_host(page)
+            except web.WrongPage as we:
+                code = "wrong_page"
+                payload["error"] = "wrong_page"
+                payload["message"] = web._redact_secrets(we)
+            else:
+                diagnostics = Path.home() / ".cgh" / "diagnostics" / meta["id"]
+                try:
+                    web.save_failed_page(page, diagnostics)
+                    payload["diagnostics"] = str(diagnostics)
+                except (cdp.CdpError, OSError) as se:
+                    payload["diagnostics"] = str(diagnostics)
+                    payload["diagnostics_warning"] = web._redact_secrets(se)
         elif (Path.home() / ".cgh" / "diagnostics" / meta["id"]).exists():
             payload["diagnostics"] = str(Path.home() / ".cgh" / "diagnostics" / meta["id"])
     finally:

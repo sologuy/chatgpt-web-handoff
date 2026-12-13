@@ -29,6 +29,13 @@ No credentials touched, stored, or moved — it drives the session you're alread
 
 ---
 
+## v0.7.6 · 2026-12-13
+
+- **GPT-6.3 & Legacy Submenu Support:** added `GPT-6.3` / `GPT-6.3 Astra` to `EXPECTED_MODELS`; updated `_EFFORT_STATE` and `_isPickerCtrlEl` so the `GPT-6.3` slider (`<span role="slider" aria-hidden="true">` inside an active `[role="menuitem"][aria-label="强度"]`) reads reliably; added lazy `Legacy models` / `较早模型` submenu ownership verification (`aria-controls` / `aria-labelledby`), model-list toggle handling, and ambiguity errors so `GPT-6.2 Astra` / `6.2` legacy models remain auditable.
+- **Draft Card, Collapse & Injection Integrity:** isolated single-card vs multi-card attachment containers (`_isExplicitCardAttr`, CJK list label boundary fixes, `<svg><title>` exclusion), guarded against race/tamper conditions when ChatGPT folds long inline drafts (>10k chars) into collapsed chips in `clear_verified_draft` / `reuse_pending_chat` / `_CLEAR_COMPOSER_JS`, preserved leading indentation in injected code blocks, and enforced `norm_card_prompt.startswith(...)` when matching folded card previews in `wait_conversation_url`.
+- **Navigation, Send Guard & Image Ownership:** introduced atomic `require_host_and_path()` across uploads, sends, polling, and `cgimg` image downloads with `guard_host()` fail-closed before diagnostics (`save_failed_page`); scoped `_SEND_BTN` to the active composer's form; hardened `_installSendGuard` with ancestor capture, non-blocking DOM/CharacterData write traps, `{once: true}` cleanup hygiene, exception rollback, and `_isCleanSentNow()` post-submit immunity; tightened `read_image_state` by canonical file/estuary ID and single-turn reply boundary (`_lastReply()`).
+- **Redaction Hardening:** closed URL query-parameter delimiter bypasses (`)`/`]`), added recursive AX-tree source/nested-dict/repeated-scheme redaction and numeric secret scrubbing, and enforced verified stylesheet/blur checks (`>= 4px`) with `!important` override restore for `failed-page.webp`.
+
 ## v0.7.5 · 2026-12-09
 
 - **2026-12-09 ChatGPT Web UI adaptation:** added `默认` / `Default` to `EXPECTED_MODELS`, removed the first-item fallback in `_MODEL_CHECKED` so an unreadable model can never silently pass as `Default`, and added `使用 ChatGPT Work` / `Use ChatGPT Work` to primary composer matching.

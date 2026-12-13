@@ -33,6 +33,7 @@ import unicodedata
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # 穿 symlink 落到仓库 bin/
 
@@ -847,11 +848,12 @@ def _checkpoint_draft(d, job_id, target_id, snapshot):
     if (not snapshot["root_path"] or not snapshot["has_composer"]
             or snapshot["messages"] or snapshot["generating"]):
         raise CdpError("准备阶段页面已不是可核验的未发首页，未更新可信快照")
+    clean_snap = {k: v for k, v in snapshot.items() if k != "dom_token"}
     with Lock(d):
         job = load_job(d, job_id)
         if (job.get("pending_page") or {}).get("target_id") != target_id:
             raise CdpError("待确认页面归属已改变，未更新可信快照")
-        job["pending_page"]["snapshot"] = snapshot
+        job["pending_page"]["snapshot"] = clean_snap
         save_job(d, job)
 
 
@@ -931,16 +933,22 @@ def _submit_locked(a):
     page = target_id = None
     try:
         continuing = bool(job.get("continue_from"))
+        expected_conv_path = (urlsplit(job["continue_from"]).path.rstrip("/") or "/") if continuing else "/"
+        atts = job.get("attachments") or []
+        att_paths = [a["path"] for a in atts]
+        pending_uploads = att_paths if atts else ()
         if continuing:
             # 续聊：复用父作业那个对话。attach_or_open 先按 page_id 认标签页，
             # 被关掉了就按 conversation_url 重开——正是"tab 还活着就接着聊"。
             page, target_id, reopened = web.attach_or_open(
                 job.get("page_id"), job["continue_from"],
-                on_reopen=lambda tid: _remember_page(d, a.id, tid))
+                on_reopen=lambda tid: _remember_page(d, a.id, tid),
+                strict_url=True)
         else:
             pending = job.get("pending_page")
             if pending:
-                page, target_id = web.reuse_pending_chat(pending)
+                page, target_id = web.reuse_pending_chat(
+                    pending, job_id=a.id, expected_uploads=pending_uploads)
             if page is None:
                 owned = [job["page_id"]] if job.get("page_id") else []
                 page, target_id = web.open_new_chat(
@@ -951,8 +959,20 @@ def _submit_locked(a):
                 draft = web.inspect_draft_state(page)
                 if not web.safe_root_draft(draft):
                     raise cdp.CdpError("新选页面不是空白首页，保留现场，未清理")
+                clear_uploads = draft["uploads"]
+                clear_sha = draft["text_sha256"]
+                clear_chips = draft["chips"]
+                clear_chip_ids = draft["chip_ids"]
+                clear_chip_hashes = draft["chip_hashes"]
+                clear_chip_base_hashes = draft.get("chip_base_hashes")
+                clear_chip_flags = draft.get("chip_label_flags")
+                clear_dom_token = draft.get("dom_token")
+                clear_job = None
+                clear_allow_any = False
                 if not web.blank_draft(draft):
                     synced_id = web.handoff_draft_id(page)
+                    clear_job = synced_id
+                    clear_allow_any = not synced_id
                     note = (f"{now()} 新开首页自动带出交接草稿 {synced_id}，清空本页后继续"
                             if synced_id else
                             f"{now()} 新开首页带出未发草稿（text={draft['text_len']}字, "
@@ -961,8 +981,60 @@ def _submit_locked(a):
                         j = load_job(d, a.id)
                         j["notes"].append(note)
                         save_job(d, j)
-            web.clear_verified_draft(page)
-            _checkpoint_draft(d, a.id, target_id, web.inspect_draft_state(page))
+                    snap_pre = dict(draft, pre_clean=True)
+                    snap_pre.pop("dom_token", None)
+                    if synced_id:
+                        snap_pre["handoff_id"] = synced_id
+                    _checkpoint_draft(d, a.id, target_id, snap_pre)
+            else:
+                snap_pending = pending.get("snapshot") or {}
+                if snap_pending:
+                    clear_job = (snap_pending.get("handoff_id") if snap_pending.get("pre_clean") else a.id)
+                    clear_allow_any = bool(snap_pending.get("pre_clean") and not snap_pending.get("handoff_id"))
+                    clear_uploads = (snap_pending.get("uploads") or []
+                                     if snap_pending.get("pre_clean")
+                                     else pending_uploads)
+                    clear_sha = snap_pending.get("text_sha256")
+                    clear_chips = snap_pending.get("chips")
+                    clear_chip_ids = snap_pending.get("chip_ids")
+                    clear_chip_hashes = snap_pending.get("chip_hashes")
+                    clear_chip_base_hashes = snap_pending.get("chip_base_hashes")
+                    clear_chip_flags = snap_pending.get("chip_label_flags")
+                else:
+                    clear_job = a.id
+                    clear_allow_any = False
+                    clear_uploads = ()
+                    clear_sha = web._EMPTY_SHA256
+                    clear_chips = 0
+                    clear_chip_ids = []
+                    clear_chip_hashes = []
+                    clear_chip_base_hashes = []
+                    clear_chip_flags = []
+                clear_dom_token = getattr(page, "_reused_dom_token", None)
+            ref_req = (
+                (d / clear_job / "request.md")
+                if (not continuing and clear_job and re.fullmatch(r"hf_\d{8}_[0-9a-z]{6}", str(clear_job)))
+                else None
+            )
+            clear_collapsed_sha = (
+                sha256(body.strip()) if (not continuing and clear_job == a.id and body.strip())
+                else (sha256(ref_req.read_text(encoding="utf-8").strip()) if (ref_req and ref_req.is_file()) else None)
+            )
+            cleared_snap = web.clear_verified_draft(
+                page, expected_job_id=clear_job,
+                expected_uploads=clear_uploads,
+                expected_text_sha256=clear_sha,
+                expected_chips=clear_chips,
+                expected_chip_ids=clear_chip_ids,
+                expected_chip_hashes=clear_chip_hashes,
+                expected_chip_base_hashes=clear_chip_base_hashes,
+                expected_chip_label_flags=clear_chip_flags,
+                expected_dom_token=clear_dom_token,
+                expected_collapsed_text_sha256=clear_collapsed_sha,
+                expected_url_path="/",
+                allow_any_handoff=clear_allow_any,
+            )
+            _checkpoint_draft(d, a.id, target_id, cleared_snap)
         web.guard_host(page)
         web.require_idle(page)
         turns_before = web.count_assistant(page) if continuing else 0
@@ -970,23 +1042,39 @@ def _submit_locked(a):
         tail_before = _tail_sig(web.read_progress(page)) if continuing else None
         # 附件先传、正文后注入：上传是异步的，等它落定的时候正文还没进去，
         # 万一超时也不用回滚已经打好的字。
-        atts = job.get("attachments") or []
         uploaded = None
-        if continuing and not atts and web.drop_uploads(page):
-            raise cdp.CdpError("输入框里有清不掉的遗留上传件，未注入或发送")
+        if continuing and not atts:
+            up_st = web.inspect_draft_state(page)
+            if up_st.get("uploads") and web.drop_uploads(
+                page, allowed_names=up_st["uploads"],
+                expected_dom_token=up_st.get("dom_token"),
+                expected_url_path=expected_conv_path,
+            ):
+                raise cdp.CdpError("输入框里有清不掉的遗留上传件，未注入或发送")
         if atts:
             gone = [a["name"] for a in atts if not Path(a["path"]).exists()]
             if gone:
                 raise cdp.CdpError(f"附件在建作业之后被移走了：{gone}")
-            uploaded = web.attach_files(page, [a["path"] for a in atts])
+            uploaded = web.attach_files(page, att_paths, expected_url_path=expected_conv_path)
             if not continuing:
-                _checkpoint_draft(d, a.id, target_id, web.inspect_draft_state(page))
+                att_snap = web.inspect_draft_state(page)
+                web.verify_draft_uploads(att_snap, att_paths)
+                if att_snap.get("text_len") or att_snap.get("chips"):
+                    raise cdp.CdpError("上传期间输入框出现未预期正文或卡片，保留现场，未清理")
+                _checkpoint_draft(d, a.id, target_id, att_snap)
 
+        cur_path = urlsplit(page.url()).path.rstrip("/") or "/"
+        if cur_path != expected_conv_path:
+            raise cdp.CdpError(f"注入正文前页面路径为 {cur_path}，与预期 {expected_conv_path} 不一致，未注入")
         # 正文超长时 ChatGPT 会转成附件，格式要求会跟着沉进去。
         # 把哨兵那一段单独内联，保证输出格式指令 ChatGPT 一定看得见。
-        injected = web.inject(page, body, tail=_format_tail(job["id"], body))
+        injected = web.inject(page, body, tail=_format_tail(job["id"], body),
+                              expected_job_id=job["id"], require_clean=(not continuing),
+                              expected_url_path=expected_conv_path)
         if not continuing:
-            _checkpoint_draft(d, a.id, target_id, web.inspect_draft_state(page))
+            inj_snap = injected["snapshot"]
+            web.verify_draft_uploads(inj_snap, att_paths if atts else ())
+            _checkpoint_draft(d, a.id, target_id, inj_snap)
 
         # ── 临界区：设档位 → 复验 → 发送确认。全机互斥 ──
         # 推理强度是账号级偏好、跨标签页实时同步，别的 harness 同时提交会把它改掉。
@@ -1001,14 +1089,16 @@ def _submit_locked(a):
                 job["model_toggle"] = eff.get("model_toggle")
                 save_job(d, job)
 
-            if (not eff["model"] or eff["model"] not in web.EXPECTED_MODELS) and not a.allow_model_drift:
+            if not eff["model"]:
+                raise cdp.CdpError("定位失败：模型菜单未读出唯一已选中模型")
+            if eff["model"] not in web.EXPECTED_MODELS and not a.allow_model_drift:
                 page.close()
                 _mark(d, a.id, "model_changed", "model_changed",
-                      f"模型不在允许列表 {web.EXPECTED_MODELS} 里，实测是 {eff['model'] or '未识别'}",
+                      f"模型不在允许列表 {web.EXPECTED_MODELS} 里，实测是 {eff['model']}",
                       hint="确认无误就改 bin/cgh_web.py 的 EXPECTED_MODELS（或设 CGH_EXPECTED_MODEL 环境变量，逗号分隔）；"
                            "只想这次放行用 --allow-model-drift")
 
-            # 发送前最后一眼：确认档位没被别人改走。此刻还没跨发送边界，中止是安全的。
+            # 发送前最后一眼：确认档位没被别人改走，且内联正文没在配置/复验期间被异步折叠成卡片。
             web.guard_host(page)
 
             settled = web.read_effort(page)
@@ -1022,6 +1112,42 @@ def _submit_locked(a):
                     job_id=a.id, effort_available=eff["available"],
                     hint="多半是另一个 harness 同时在提交。直接重跑 submit 即可——"
                          "本次未发送、不消耗额度、作业状态未变")
+
+            expected_mode = (injected.get("expected_mode")
+                             or ("attachment_tail"
+                                 if (injected.get("mode") == "attachment" and injected.get("tail_inline"))
+                                 else injected.get("mode")))
+            expected_chips = injected.get("expected_chips", injected.get("chips_after", 0))
+            expected_sha = injected.get("text_sha256")
+            expected_chip_ids = injected.get("chip_ids")
+            expected_chip_hashes = injected.get("chip_hashes")
+            expected_chip_base_hashes = injected.get("chip_base_hashes")
+            expected_chip_flags = injected.get("chip_label_flags")
+            if expected_mode in {"inline", "attachment_tail"}:
+                draft_now = web.inspect_draft_state(page)
+                bad_inline = (expected_mode == "inline"
+                              and (draft_now["chips"] or not draft_now["text_len"]))
+                bad_att = (expected_mode == "attachment_tail"
+                           and (draft_now["chips"] != expected_chips or not draft_now["text_len"]))
+                bad_sha = bool(expected_sha) and draft_now.get("text_sha256") != expected_sha
+                upgraded_chips = web._is_unlabelled_to_job_upgrade(
+                    draft_now.get("chips"), draft_now.get("chip_ids"),
+                    expected_chips, expected_chip_ids,
+                    expected_chip_flags, job["id"],
+                    cur_base_hashes=draft_now.get("chip_base_hashes"),
+                    exp_base_hashes=expected_chip_base_hashes,
+                )
+                bad_id = any(cid not in (None, job["id"]) for cid in (draft_now.get("chip_ids") or []))
+                if expected_chip_ids is not None and expected_chip_ids != draft_now.get("chip_ids") and not upgraded_chips:
+                    bad_id = True
+                if expected_chip_hashes is not None and expected_chip_hashes != draft_now.get("chip_hashes") and not upgraded_chips:
+                    bad_id = True
+                if bad_inline or bad_att or bad_sha or bad_id:
+                    page.close()
+                    die("inject_collapsed",
+                        "正文或内联尾注在提交前发生变化，缺少内联输出格式指令；"
+                        "本次未发送、未清页，核对页面草稿后可重试 submit（新建作业仍保留原可信快照）",
+                        job_id=a.id)
 
             # 原子 check-and-set：入口那次检查在锁外，两个并发 submit 能同时通过。
             # 真正的闸门必须在同一把锁里「重读 → 复检 → 打戳」，缺一环就还是有并发窗口。
@@ -1043,33 +1169,50 @@ def _submit_locked(a):
             # 都不能证明「没发出去」——一律按不确定处理，绝不自动重投。
             try:
                 try:
-                    web.send(page, expected_uploads=[x["path"] for x in atts])
+                    web.send(page, expected_uploads=att_paths,
+                             expected_mode=expected_mode, expected_chips=expected_chips,
+                             expected_text_sha256=expected_sha, expected_job_id=job["id"],
+                             expected_chip_ids=expected_chip_ids,
+                             expected_chip_hashes=expected_chip_hashes,
+                             expected_chip_base_hashes=expected_chip_base_hashes,
+                             expected_chip_label_flags=expected_chip_flags,
+                             expected_url_path=expected_conv_path)
+                except web.PreSendWrongPage as e:
+                    with Lock(d):
+                        j = load_job(d, a.id)
+                        j["send_attempted_at"] = None
+                        j["status"] = "created"
+                        save_job(d, j)
+                    page.close()
+                    _mark(d, a.id, "wrong_page", "wrong_page", web._redact_secrets(e))
                 except web.SendNotTaken as e:
                     # 确证没发出去，那就把刚打的发送戳撤回——否则下次 submit
                     # 会被幂等闸门拦住，逼人去做 confirm / --force-resend，
                     # 而那两条都是给「真不确定」准备的，这里并不是。
+                    safe_err = web._redact_secrets(e)
                     with Lock(d):
                         j = load_job(d, a.id)
                         j["send_attempted_at"] = None
                         # 状态也要退回去。只撤发送戳、留着 generating 的话，
                         # 作业会卡成「活跃但永远等不到回答」，还占着单作业闸门。
                         j["status"] = "created"
-                        j["notes"].append(f"{now()} send_not_taken: {e}")
+                        j["notes"].append(f"{now()} send_not_taken: {safe_err}")
                         save_job(d, j)
                     page.close()
-                    die("send_not_taken", str(e), job_id=a.id,
+                    die("send_not_taken", safe_err, job_id=a.id,
                         hint="未点击或确证未发送；检查页面就绪后可重试 submit")
                 if continuing:
                     # 续聊时 URL 不变，wait_conversation_url 会立刻返回、等于没验。
                     # 必须看到带本作业标记的已发送用户消息。
-                    web.wait_new_turn(page, job["id"])
-                    url = web.wait_conversation_url(page)
+                    web.wait_new_turn(page, job["id"], expected_url_path=expected_conv_path)
+                    url = web.wait_conversation_url(
+                        page, expected_job_id=job["id"], expected_url_path=expected_conv_path)
                 else:
-                    url = web.wait_conversation_url(page)
+                    url = web.wait_conversation_url(page, expected_job_id=job["id"], require_first_turn=True)
             except Exception as e:
                 page.close()
                 _mark(d, a.id, "send_unknown", "send_unknown",
-                      f"跨过发送边界后结果不确定：{e}",
+                      f"跨过发送边界后结果不确定：{web._redact_secrets(e)}",
                       hint=f"去浏览器看那个标签页；真发出去了 cgh confirm --id {a.id} --url <对话URL>")
     except BrowserBusy as e:
         if page:
@@ -1100,19 +1243,28 @@ def _submit_locked(a):
         diag_err = None
         if page:
             try:
-                (jd / "failed-page.txt").write_text(
-                    json.dumps(web.read_progress(page), ensure_ascii=False, indent=2),
-                    encoding="utf-8")
-            except (cdp.CdpError, OSError):
-                pass
-            if status == "ui_changed":
+                web.guard_host(page)
+                prog_diag = web.read_progress(page)
                 try:
+                    full_diag = web._redact_secrets(web.read_full(page))
+                    prog_diag["tail"] = full_diag[-1200:]
+                except (cdp.CdpError, OSError):
+                    prog_diag.pop("tail", None)
+                    prog_diag["tail_omitted"] = "full_read_unavailable"
+                (jd / "failed-page.txt").write_text(
+                    json.dumps(web._redact_obj(prog_diag), ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+                if status == "ui_changed":
                     web.save_failed_page(page, jd)
-                except (cdp.CdpError, OSError) as se:
-                    diag_err = str(se)
+            except web.WrongPage as we:
+                status, code = "wrong_page", "wrong_page"
+                e = we
+            except (cdp.CdpError, OSError) as se:
+                if status == "ui_changed":
+                    diag_err = web._redact_secrets(se)
             page.close()
         extra = {"diagnostics_warning": diag_err} if diag_err else {}
-        _mark(d, a.id, status, code, str(e), **extra)
+        _mark(d, a.id, status, code, web._redact_secrets(e), **extra)
 
     with Lock(d):
         job = load_job(d, a.id)
@@ -1152,26 +1304,27 @@ def cmd_confirm(a):
         die("terminal", f"作业已是终态：{job['status']}，不覆盖已有结果")
     if not job.get("send_attempted_at") and not a.force:
         die("not_sent", "这个作业没有跨过发送边界，没什么可确认的", status=job["status"])
-    url = a.url.strip()
-    if web.is_temporary_conversation_url(url):
-        die("bad_url", "这是客户端临时 id，事后打不开。在浏览器里等它变成真 id 再抄", got=url)
-    if not web.is_conversation_url(url):
-        die("bad_url", "对话 URL 形如 https://chatgpt.com/c/<id>", got=url)
-    if job.get("continue_from") and url.split("?")[0].split("#")[0] != job["continue_from"].split("?")[0].split("#")[0]:
+    raw_url = a.url.strip()
+    if web.is_temporary_conversation_url(raw_url):
+        die("bad_url", "这是客户端临时 id，事后打不开。在浏览器里等它变成真 id 再抄", got=web._redact_secrets(raw_url))
+    if not web.is_conversation_url(raw_url):
+        die("bad_url", "对话 URL 形如 https://chatgpt.com/c/<id>", got=web._redact_secrets(raw_url))
+    url = web.canonical_conversation_url(raw_url)
+    if job.get("continue_from") and url != web.canonical_conversation_url(job["continue_from"]):
         die("conversation_mismatch", "续聊只能确认原对话，未修改作业", expected=job["continue_from"])
     page = None
     opened = []
     try:
         page, target_id, _ = web.attach_or_open(job.get("page_id"), url, on_reopen=opened.append)
         prog = web.read_progress(page)
-        if prog["url"].split("?")[0].split("#")[0] != url.split("?")[0].split("#")[0]:
+        if web.canonical_conversation_url(prog["url"]) != url:
             die("conversation_mismatch", "当前标签页与待确认的对话 URL 不一致，未修改作业", page_id=target_id)
         if job["id"] not in prog["user_job_ids"]:
             die("turn_unverified", "未看到本作业已发送的用户消息；仅有对话 URL 不能确认发送",
                 job_id=job["id"], page_id=target_id, found=prog["user_job_ids"])
     except (cdp.CdpError, OSError) as e:
         _, code = _classify(e)
-        die(code, str(e), job_id=job["id"], page_id=opened[-1] if opened else job.get("page_id"))
+        die(code, web._redact_secrets(e), job_id=job["id"], page_id=opened[-1] if opened else job.get("page_id"))
     finally:
         if page:
             page.close()
@@ -1279,21 +1432,47 @@ def _poll_once(d, job_id, hold=None, resume=False):
                     j = load_job(d, job["id"])
                     j["page_id"] = tid
                     save_job(d, j)
+        web.guard_host(page)
         prog = web.read_response(page)
+        web.guard_host(page)
+        if prog.get("host") is not None and prog.get("host") not in web.CHATGPT_HOSTS:
+            raise web.WrongPage(f"轮询读取期间页面离开白名单域名：{web._redact_secrets(prog.get('host'))}")
+        prog_parsed = urlsplit(prog.get("url") or "")
+        if prog_parsed.netloc and prog_parsed.netloc not in web.CHATGPT_HOSTS:
+            raise web.WrongPage(f"轮询读取期间页面离开白名单域名：{web._redact_secrets(prog_parsed.netloc)}")
         raw = prog.pop("text")
-        if (web.is_temporary_conversation_url(job.get("conversation_url"))
-                and web.is_conversation_url(prog.get("url"))):
-            with Lock(d):
-                j = load_job(d, job_id)
-                if web.is_temporary_conversation_url(j.get("conversation_url")):
-                    j["conversation_url"] = prog["url"]
-                    j["notes"].append(f"{now()} 已从原标签页回读正式会话 URL")
-                    save_job(d, j)
+        if web.is_conversation_url(job.get("conversation_url")):
+            want_poll_path = web._norm_url_path(urlsplit(job["conversation_url"]).path)
+            got_poll_path = web._norm_url_path(urlsplit(prog.get("url") or "").path)
+            if got_poll_path != want_poll_path:
+                raise cdp.CdpError(
+                    f"轮询期间标签页已跳转到 {web._redact_secrets(prog.get('url'))}，"
+                    f"与目标对话 {web._redact_secrets(job['conversation_url'])} 不一致"
+                )
+        elif (web.is_temporary_conversation_url(job.get("conversation_url"))
+                and not web.is_conversation_url(prog.get("url"))):
+            want_poll_path = web._norm_url_path(urlsplit(job["conversation_url"]).path)
+            got_poll_path = web._norm_url_path(urlsplit(prog.get("url") or "").path)
+            if got_poll_path != want_poll_path:
+                raise cdp.CdpError(
+                    f"轮询期间标签页已跳转到 {web._redact_secrets(prog.get('url'))}，"
+                    f"与临时对话 {web._redact_secrets(job['conversation_url'])} 不一致"
+                )
         # 前轮仍在更新、或旧消息被虚拟化移出 DOM 时，计数/尾部变化都不能证明归属。
         # 本作业完整结果可独立确认；无标记回复则必须位于本轮已发送用户消息之后。
         own_result = job["id"] in prog["assistant_job_ids"]
         own_user = job["id"] in prog["user_job_ids"]
         new_turn = own_result or (own_user and prog["assistant_after_user"])
+        if (web.is_temporary_conversation_url(job.get("conversation_url"))
+                and web.is_conversation_url(prog.get("url"))
+                and (own_result or own_user)):
+            clean_url = web.canonical_conversation_url(prog["url"])
+            with Lock(d):
+                j = load_job(d, job_id)
+                if web.is_temporary_conversation_url(j.get("conversation_url")):
+                    j["conversation_url"] = clean_url
+                    j["notes"].append(f"{now()} 已从原标签页回读正式会话 URL")
+                    save_job(d, j)
 
         # 页面结构还认得出来吗？认不出来就不能拿「没有停止按钮」当「生成完了」——
         # ChatGPT 改个 testid，每次 poll 都会立刻看起来像"已完成"，静默给出半截结果。
@@ -1371,12 +1550,12 @@ def _poll_once(d, job_id, hold=None, resume=False):
             with Lock(d):
                 j = load_job(d, job["id"])
                 j["transient_errors"] = j.get("transient_errors", 0) + 1
-                j["notes"].append(f"{now()} 轮询传输异常（{code}），下一跳重连：{e}")
+                j["notes"].append(f"{now()} 轮询传输异常（{code}），下一跳重连：{web._redact_secrets(e)}")
                 save_job(d, j)
             return False, dict(job_id=job["id"], status="generating", transient=code,
                                chars=job.get("last_len", 0),
                                hint="本地 CDP 连接抖动，作业仍在生成；下一跳会重连")
-        _mark(d, job["id"], status, code, str(e))
+        _mark(d, job["id"], status, code, web._redact_secrets(e))
 
     with Lock(d):
         job = load_job(d, job["id"])

@@ -203,6 +203,11 @@ _DEAD = {"vis": None, "focus": False, "raf": False, "timer": False}
 class Page(Session):
     """页面级会话：JS 求值 + 真实鼠标事件。"""
 
+    def _check_guard(self, guard=None):
+        fn = guard if guard is not None else getattr(self, "_host_guard", None)
+        if fn:
+            fn()
+
     def evaluate(self, expression, timeout=60):
         r = self.call(
             "Runtime.evaluate",
@@ -222,29 +227,77 @@ class Page(Session):
     def press(self, key, vk, times=1, gap=0.45):
         """按方向键之类的功能键。ChatGPT 的档位滑块只吃键盘，点不动。"""
         for _ in range(times):
+            self._check_guard()
             for t in ("rawKeyDown", "keyUp"):
                 self.call("Input.dispatchKeyEvent",
                           {"type": t, "key": key, "code": key,
                            "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk})
             time.sleep(gap)
 
-    def set_file_input(self, finder_js, paths, timeout=60):
+    def set_file_input(self, finder_js, paths, timeout=60, guard=None,
+                       expected_hosts=None, expected_url_path=None):
         """把本地文件塞进一个 <input type=file>。
 
         走 DOM.setFileInputFiles 而不是模拟点击——点了会弹系统文件选择框，
         那是原生窗口，CDP 够不着，一弹就把整条自动化堵死。
         需要元素的 objectId，所以这里不能用 evaluate（它 returnByValue）。
         """
+        want_p = (expected_url_path.rstrip("/") or "/") if expected_url_path is not None else None
+        exp_hosts = sorted(expected_hosts) if expected_hosts else None
+
+        def _verify_ctx():
+            self._check_guard(guard)
+            if guard is None and (exp_hosts is not None or want_p is not None):
+                r_loc = self.call(
+                    "Runtime.evaluate",
+                    {"expression": "({host: location.host, path: location.pathname})", "returnByValue": True},
+                    timeout,
+                )
+                loc = (r_loc.get("result") or {}).get("value")
+                if not isinstance(loc, dict):
+                    raise CdpError("设置文件输入框前无法读取页面位置")
+                if exp_hosts is not None and loc.get("host") not in exp_hosts:
+                    self._check_guard()
+                    raise CdpError(f"设置文件输入框前页面离开白名单域名：{loc.get('host')}")
+                if want_p is not None:
+                    got_p = (loc.get("path") or "/").rstrip("/") or "/"
+                    if got_p != want_p:
+                        raise CdpError(f"设置文件输入框前页面路径变为 {got_p}，与预期 {want_p} 不一致")
+
+        _verify_ctx()
+        expr_parts = []
+        if exp_hosts:
+            expr_parts.append(
+                f"const _h = {json.dumps(exp_hosts)}; "
+                "if (!_h.includes(location.host)) throw new Error('CGH_WRONG_HOST:' + location.host);"
+            )
+        if want_p is not None:
+            expr_parts.append(
+                "const _np = p => ((p || '/').replace(/\\/+$/, '') || '/'); "
+                f"const _wp = {json.dumps(want_p)}; "
+                "if (_np(location.pathname) !== _wp) throw new Error('CGH_PATH_CHANGED:' + location.pathname);"
+            )
+        if expr_parts:
+            expr = f"(() => {{{' '.join(expr_parts)} return ({finder_js});}})()"
+        else:
+            expr = "(" + finder_js + ")"
         r = self.call("Runtime.evaluate",
-                      {"expression": "(" + finder_js + ")", "returnByValue": False}, timeout)
+                      {"expression": expr, "returnByValue": False}, timeout)
         if "exceptionDetails" in r:
+            desc = r["exceptionDetails"].get("exception", {}).get("description") or r["exceptionDetails"].get("text")
+            if desc and ("CGH_WRONG_HOST:" in desc or "CGH_PATH_CHANGED:" in desc):
+                self._check_guard(guard)
+                raise CdpError(f"设置文件输入框前页面状态变化：{desc}")
             raise CdpError(f"定位失败：文件输入框求值异常 {r['exceptionDetails'].get('text')}")
         obj = r.get("result", {})
         if obj.get("subtype") == "null" or "objectId" not in obj:
+            _verify_ctx()
             raise CdpError("定位失败：页面上没有可用的文件输入框")
         try:
+            _verify_ctx()
             self.call("DOM.setFileInputFiles",
                       {"files": [str(x) for x in paths], "objectId": obj["objectId"]}, timeout)
+            _verify_ctx()
         finally:
             try: self.call("Runtime.releaseObject", {"objectId": obj["objectId"]}, 10)
             except Exception: pass
@@ -271,9 +324,6 @@ class Page(Session):
                 self.call(method, params)
             except CdpError:
                 pass          # 老版本 Chrome 可能没有，留给下面的自检去判
-        if not check:
-            return None
-
         if not check:
             return None
         return self._verify_awake()
@@ -381,11 +431,17 @@ class Page(Session):
 
     # -- 鼠标 ------------------------------------------------------------
 
-    def click_point(self, x, y):
+    def click_point(self, x, y, guard=None, post_press_guard=None):
         """派发真实鼠标事件（Radix 等库依赖 trusted event，JS .click() 不可靠）。"""
+        self._check_guard(guard)
         base = {"x": x, "y": y, "button": "left", "clickCount": 1}
         self.call("Input.dispatchMouseEvent", dict(base, type="mouseMoved", button="none", clickCount=0))
+        self._check_guard(guard)
         self.call("Input.dispatchMouseEvent", dict(base, type="mousePressed"))
+        if post_press_guard:
+            post_press_guard()
+        else:
+            self._check_guard(guard)
         self.call("Input.dispatchMouseEvent", dict(base, type="mouseReleased"))
 
     def hit_point(self, finder_js):
@@ -415,7 +471,7 @@ class Page(Session):
     def hittable(self, finder_js):
         return self.hit_point(finder_js) is not None
 
-    def wait_hittable(self, finder_js, what="元素", timeout=15, stable=True):
+    def wait_hittable(self, finder_js, what="元素", timeout=15, stable=True, guard=None):
         """等到元素可命中；stable=True 还要求坐标连续两次读数一致。
 
         命中测试和实际点击之间隔着两三个 CDP 往返。菜单展开动画期间元素一直在动，
@@ -424,6 +480,7 @@ class Page(Session):
         deadline = time.time() + timeout
         prev = None
         while time.time() < deadline:
+            self._check_guard(guard)
             box = self.hit_point(finder_js)
             if box:
                 if not stable:
@@ -440,35 +497,50 @@ class Page(Session):
     # 命中在浏览器进程侧会失败——事件哪儿都不到，元素连 pointerdown 都收不到。
     # 这种页只能在渲染进程里直接往元素上派发事件序列。Radix 之类的库看的是
     # pointerdown/click 有没有到，不检查 isTrusted，所以合成事件够用。
-    _JS_CLICK = """(el => {
+    _JS_CLICK = """((el, hostChk) => {
+      const ok = () => !hostChk || hostChk();
       const r = el.getBoundingClientRect();
       const x = r.left + r.width / 2, y = r.top + r.height / 2;
       const base = {bubbles: true, cancelable: true, composed: true,
                     clientX: x, clientY: y, button: 0,
                     pointerId: 1, pointerType: 'mouse', isPrimary: true};
-      const P = (t, o) => el.dispatchEvent(new PointerEvent(t, {...base, ...o}));
-      const M = (t, o) => el.dispatchEvent(new MouseEvent(t, {...base, ...o}));
-      P('pointerover', {buttons: 0}); P('pointerenter', {buttons: 0});
-      P('pointermove', {buttons: 0}); M('mousemove', {buttons: 0});
-      P('pointerdown', {buttons: 1}); M('mousedown', {buttons: 1});
-      P('pointerup', {buttons: 0});   M('mouseup', {buttons: 0});
-      M('click', {buttons: 0});
-      return true;
+      const P = (t, o) => ok() && (el.dispatchEvent(new PointerEvent(t, {...base, ...o})), true);
+      const M = (t, o) => ok() && (el.dispatchEvent(new MouseEvent(t, {...base, ...o})), true);
+      for (const step of [
+        () => P('pointerover', {buttons: 0}), () => P('pointerenter', {buttons: 0}),
+        () => P('pointermove', {buttons: 0}), () => M('mousemove', {buttons: 0}),
+        () => P('pointerdown', {buttons: 1}), () => M('mousedown', {buttons: 1}),
+        () => P('pointerup', {buttons: 0}),   () => M('mouseup', {buttons: 0}),
+        () => M('click', {buttons: 0}),
+      ]) {
+        if (!step()) return '__wrong_host__';
+      }
+      return ok() ? true : '__wrong_host__';
     })"""
 
-    def click_js(self, finder_js, what="元素", timeout=15):
+    def click_js(self, finder_js, what="元素", timeout=15, guard=None):
         """点元素的可视中心。自带等待重试——ChatGPT 的 composer 与菜单都是分批渲染的，
         打一次就放弃会把「还没渲染完」误报成「UI 改版了」。
 
         页面可见时用真实鼠标事件（最贴近用户行为）；页面在后台时改用页内事件派发，
         否则点击会静默丢失。不为此把标签页调到前台——那会打断用户。
         """
-        box = self.wait_hittable(finder_js, what, timeout)
+        box = self.wait_hittable(finder_js, what, timeout, guard=guard)
+        self._check_guard(guard)
         if self.evaluate("document.visibilityState") == "hidden":
-            self.evaluate(f"(() => {{ const el = ({finder_js}); "
-                          f"return el ? {self._JS_CLICK}(el) : false; }})()")
+            self._check_guard(guard)
+            allowed = getattr(self, "_allowed_hosts", None)
+            host_fn = (f"() => {json.dumps(list(allowed))}.includes(location.host)"
+                       if allowed else "null")
+            host_chk = f"if (!({host_fn})()) return '__wrong_host__'; " if allowed else ""
+            res = self.evaluate(
+                f"(() => {{ {host_chk}const el = ({finder_js}); "
+                f"return el ? {self._JS_CLICK}(el, {host_fn}) : false; }})()"
+            )
+            if res == "__wrong_host__":
+                self._check_guard(guard)
         else:
-            self.click_point(box["x"], box["y"])
+            self.click_point(box["x"], box["y"], guard=guard)
         return box
 
 

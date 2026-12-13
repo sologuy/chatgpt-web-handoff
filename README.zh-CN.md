@@ -27,6 +27,13 @@
 
 ---
 
+## v0.7.6 · 2026-12-13
+
+- **GPT-6.3 与「较早模型」子菜单适配**：`EXPECTED_MODELS` 纳入 `GPT-6.3` / `GPT-6.3 Astra`；适配 `GPT-6.3` 将 `<span role="slider" aria-hidden="true">` 嵌套在可用 `[role="menuitem"][aria-label="强度"]` 内的结构并修复 `aria-label` 识别；补齐 `较早模型 / Legacy models` 懒加载子菜单归属校验（`aria-controls` / `aria-labelledby`）、模型列表切换与多选中歧义阻断，保留对旧模型回读的可审计性。
+- **粘贴卡片、折叠草稿与注入完整性**：精确区分显式单张卡片与多卡片列表容器（`_isExplicitCardAttr`、修复中文列表标签边界、剥离无标签按钮内 SVG `<title>`）；保护万字以上正文字段折叠为芯片时的跨重试/清理原子性（`reuse_pending_chat` / `clear_verified_draft` / `_CLEAR_COMPOSER_JS`）；注入后校验改为保留行首缩进（`_preserve_space_norm`）防代码块丢空格；`wait_conversation_url` 对折叠卡片改为强校验提示词唯一前缀匹配（`startswith`）。
+- **导航白名单、发送守卫与生图归属**：抽离单次 `page.url()` 原子核验 `require_host_and_path()` 覆盖上传、发送、轮询与 `cgimg` 取图，`save_failed_page` 与失败诊断前强制 `guard_host()`；`_SEND_BTN` 优先限定当前 `form` 作用域；`_installSendGuard` 补齐祖先链监听、`CharacterData`/属性防篡改、`{once: true}` 清理、安装异常回滚及 `_isCleanSentNow()` 提交后收尾免疫；`read_image_state` 按规范文件 ID 排除参考图并锁定首轮 `_lastReply()` 边界。
+- **日志与截图脱敏加固**：修复 URL 查询参数 `)`/`]` 边界截断泄漏，加固 AX Tree 嵌套 `sources`、连续重复认证 Scheme 与拆分数字敏感值的递归脱敏及 `secret_bag` 清理；`failed-page.webp` 遮罩强制校验 `<style>.sheet` 生效、覆盖内联 `!important` 并核验真实计算样式 `blur >= 4px`。
+
 ## v0.7.5 · 2026-12-09
 
 - **2026-12-09 ChatGPT Web 改版适配**：`EXPECTED_MODELS` 纳入新版模型菜单首项 `默认` / `Default`，同时移除 `_MODEL_CHECKED` 找不到选中项时回退首项的兜底并在模型未识别时阻断发送；`_COMPOSER` 优先级 ① 补齐 `使用 ChatGPT Work` / `Use ChatGPT Work`。
